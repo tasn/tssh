@@ -34,10 +34,18 @@ attached_count() {
   echo "${n:-0}"
 }
 # Type a command until its output shows up (the multiplexer may still be drawing).
+# On failure, show the client's screen once per client (what the multiplexer shows).
 see() { # CLIENT COMMAND EXPECTED
   wait_for "screen_of $1 | grep -q -- '$3'" 1 && return 0
   type_line "$1" "$2"
-  wait_for "screen_of $1 | grep -q -- '$3'" 5
+  wait_for "screen_of $1 | grep -q -- '$3'" 5 && return 0
+  if [ ! -f "$W/dumped-$1" ]; then
+    touch "$W/dumped-$1"
+    echo "--- screen of $1 (expected '$3'):" >&2
+    screen_of "$1" >&2
+    echo "---" >&2
+  fi
+  return 1
 }
 
 run() {
