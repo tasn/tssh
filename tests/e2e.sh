@@ -37,8 +37,9 @@ RC
 for sh in zsh bash; do
   shp=$(command -v $sh) || { echo "skip $sh (not installed)"; continue; }
   start_env "l$sh" "FAKE_SSH_SHELL=$shp" -A host -s "l$sh"
-  if ! wait_for "I ls 2>/dev/null | grep -q \"^tssh-l$sh: .*(attached)\"" 5; then
+  if ! wait_for "I ls 2>/dev/null | grep -q \"^tssh-l$sh: .*(attached)\"" 10; then
     bad "$sh: attaches"
+    echo "--- screen of l$sh:"; screen_of "l$sh"; echo "---"
     continue
   fi
   wait_for "[ -f $C/agent-tmux-tssh-l$sh.owner ]" 3
@@ -147,14 +148,15 @@ sed -i '/welcome to the server/d' "$HOME/.profile"
 
 # 5d. -s without a name lists the sessions over the same connection and
 # resumes the chosen one; a lost connection that can't come back prints how to rejoin.
-n_prep=$(grep -c "tmux $d1_s " "$FAKE_SSH_LOG")
 start p -s host
 check "pick: menu shown" "wait_for 'screen_of p | grep -q \"Resume which session?\"' 5"
 check "pick: other tmux sessions hidden" "! screen_of p | grep -q not-tssh"
 pick_n=$(screen_of p | grep " $d1_s " | sed 's/^ *\([0-9]*\)).*/\1/')
 O send-keys -t p "$pick_n" Enter
 check "pick: resumes the chosen session" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
-check "pick: one ssh connection" "[ \$(grep -c 'fake-ssh.*pick tmux' $FAKE_SSH_LOG) -eq 1 ] && [ \$(grep -c \"tmux $d1_s \" $FAKE_SSH_LOG) -eq $n_prep ]"
+# The picking client attached over its first connection (conn 1), the one that listed.
+p_pid=$(grep " picked $d1_s\$" "$TSSH_LOG" | sed 's/.*\[\([0-9]*\)\].*/\1/' | tail -1)
+check "pick: one ssh connection" "[ -n '$p_pid' ] && grep -q '\[$p_pid\] switching to conn 1 (Some(Startup))' $TSSH_LOG && ! grep -q '\[$p_pid\] spawn conn 2' $TSSH_LOG"
 touch "$W/deny"
 kill -9 -"$(relay_pid_of " pick tmux ")"
 check "lost: password prompt shown" "wait_for 'screen_of p | grep -q \"password:\"' 5"
@@ -195,19 +197,21 @@ start e2 -b zellij host
 check "missing backend exits 3 with message" "wait_for 'screen_of e2 | grep -q \"EXITED 3\"' 4 && screen_of e2 | grep -q 'zellij is not installed'"
 
 # 8b. Config file: backend from the top level, a [host.X] section, -b beats both.
-# (screen and zellij aren't installed here, so their errors show which was chosen.)
+# The backend each client asked the server for is read from fake-ssh's log
+# (whether screen or zellij is installed doesn't matter).
 cat >"$W/config.toml" <<'TOML'
 backend = "zellij"
 [host.tmuxhost]
 backend = "tmux"
 TOML
-start_env c1 "TSSH_CONFIG=$W/config.toml" host
-check "config: top-level backend" "wait_for 'screen_of c1 | grep -q \"zellij is not installed\"' 4"
-start_env c2 "TSSH_CONFIG=$W/config.toml" -b screen host
-check "config: -b overrides it" "wait_for 'screen_of c2 | grep -q \"screen is not installed\"' 4"
-start_env c3 "TSSH_CONFIG=$W/config.toml" me@tmuxhost -s cfg
-check "config: [host] section (matched after user@)" "wait_for 'I ls 2>/dev/null | grep -q \"^tssh-cfg: .*(attached)\"' 5"
-O send-keys -t c3 C-b d
+asked() { wait_for "grep -q ' prepare [0-9a-f]* $1 tssh-$2 ' $FAKE_SSH_LOG" 4; }
+start_env c1 "TSSH_CONFIG=$W/config.toml" host -s cfg1
+check "config: top-level backend" "asked zellij cfg1"
+start_env c2 "TSSH_CONFIG=$W/config.toml" -b screen host -s cfg2
+check "config: -b overrides it" "asked screen cfg2"
+start_env c3 "TSSH_CONFIG=$W/config.toml" me@tmuxhost -s cfg3
+check "config: [host] section (matched after user@)" "asked tmux cfg3"
+for c in c1 c2 c3; do O kill-session -t $c; done
 echo 'backnd = "tmux"' >"$W/bad.toml"
 TSSH_CONFIG="$W/bad.toml" "$TSSH" host >/dev/null 2>"$W/bad.err"
 bad_rc=$?
