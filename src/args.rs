@@ -30,6 +30,8 @@ pub struct Args {
     pub session: Option<String>,
     pub backend: Backend,
     pub resume: Option<String>,
+    /// `--list`: print the server's tssh sessions instead of connecting.
+    pub list: bool,
 }
 
 pub enum Parsed {
@@ -56,6 +58,7 @@ impl fmt::Display for ArgError {
 
 pub const USAGE: &str = "\
 usage: tssh [ssh options] [-s session] [-b tmux|screen|zellij] [--resume ID] host
+       tssh [ssh options] [-b tmux|screen|zellij] --list host
 
 Persistent SSH sessions backed by tmux, screen or zellij, reconnecting
 instantly after network changes, drops and sleep.
@@ -64,6 +67,7 @@ instantly after network changes, drops and sleep.
                        default: a new session per invocation, tssh-<ID>
   -b, --backend NAME   tmux (default), screen or zellij
       --resume ID      reconnect as an earlier invocation (its tssh-<ID> session)
+      --list           list the server's tssh sessions and how to rejoin them
   -h, --help           show this help
   -V, --version        show version
       --completions SHELL  print a completion script (zsh or bash), e.g. in ~/.zshrc:
@@ -104,6 +108,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     let mut session: Option<String> = None;
     let mut backend = Backend::Tmux;
     let mut resume = None;
+    let mut list = false;
 
     let need = |it: &mut dyn Iterator<Item = String>, what: &str| {
         it.next().ok_or_else(|| ArgError(format!("option {what} needs an argument")))
@@ -128,6 +133,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                 }
                 "help" => return Ok(Parsed::Help),
                 "version" => return Ok(Parsed::Version),
+                "list" => list = true,
                 "completions" => {
                     let v = match inline {
                         Some(v) => v,
@@ -209,7 +215,10 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         && !valid_id(r) {
             return Err(ArgError(format!("invalid --resume ID '{r}' (16 hex digits)")));
         }
-    Ok(Parsed::Run(Args { ssh_opts, host, session, backend, resume }))
+    if list && (session.is_some() || resume.is_some()) {
+        return Err(ArgError("--list can't be combined with --session or --resume".into()));
+    }
+    Ok(Parsed::Run(Args { ssh_opts, host, session, backend, resume, list }))
 }
 
 #[cfg(test)]
@@ -247,6 +256,14 @@ mod tests {
         let p = parse(["--completions=bash"].iter().map(|s| s.to_string())).unwrap();
         assert!(matches!(p, Parsed::Completions(Shell::Bash)));
         assert!(parse(["--completions", "fish"].iter().map(|s| s.to_string())).is_err());
+    }
+
+    #[test]
+    fn list() {
+        let a = run(&["-A", "--list", "h"]);
+        assert!(a.list);
+        assert_eq!(a.ssh_opts, vec!["-A"]);
+        assert!(parse(["--list", "-s", "x", "h"].iter().map(|s| s.to_string())).is_err());
     }
 
     #[test]

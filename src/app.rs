@@ -3,13 +3,13 @@
 
 use crate::args::Args;
 use crate::pty::{self, PtyChild, PtyEvent};
+use crate::remote::{self, rand_hex};
 use crate::term;
 use crate::watch::WakeDetector;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 
-const HELPER: &str = include_str!("helper.sh");
 const UNANSWERED_BASE: Duration = Duration::from_millis(1500);
 const UNANSWERED_MAX: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS_WHILE_ALIVE: u32 = 6;
@@ -103,30 +103,6 @@ pub struct App {
     last_status: Option<Instant>,
 }
 
-fn rand_hex(n: usize) -> String {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let seed = t.as_nanos() as u64 ^ (std::process::id() as u64) << 32;
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = (seed.rotate_left(i as u32 * 8) & 0xff) as u8;
-        }
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// FNV-1a: content address for the cached helper (not a security boundary; the
-/// cache lives in the user's own home directory).
-fn helper_hash() -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in HELPER.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
-
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -168,7 +144,7 @@ impl App {
         App {
             session,
             ssh: std::env::var("TSSH_SSH").unwrap_or_else(|_| "ssh".into()),
-            helper_path: format!("~/.cache/tssh/helper-{}.sh", helper_hash()),
+            helper_path: remote::helper_path(),
             args,
             conn_id,
             tx,
@@ -208,23 +184,8 @@ impl App {
         )
     }
 
-    /// Remote command. Rejoins run the cached helper directly (no checks). The first
-    /// join (or a rejoin that found the cache gone) runs a small bootstrap that uploads
-    /// the helper in-band over the pty if it's missing. Every shell (sh, bash, zsh,
-    /// fish, csh) must parse these: no `!`, no `$(...)`, single quotes only.
     fn remote_command(&self, nonce: &str, bootstrap: bool) -> String {
-        let args = self.prepare_args(nonce);
-        if !bootstrap {
-            return format!("exec sh {} {}", self.helper_path, args);
-        }
-        let file = self.helper_path.trim_start_matches("~/");
-        format!(
-            "exec sh -c 'D=$HOME/.cache/tssh; P=$HOME/{file}; \
-if [ ! -f \"$P\" ]; then mkdir -p \"$D\" && chmod 700 \"$D\" || exit 3; stty -echo; \
-echo TSSH-UPLOAD \"$5\"; T=\"$P.$$\"; : > \"$T\" || exit 3; \
-while IFS= read -r l && [ \"$l\" != TSSH-EOF ]; do printf \"%s\\n\" \"$l\" >> \"$T\"; done; \
-mv -f \"$T\" \"$P\" || exit 3; fi; exec sh \"$P\" \"$@\"' tssh {args}"
-        )
+        remote::command(&self.prepare_args(nonce), nonce, bootstrap)
     }
 
     fn ssh_argv(&self, background: bool, remote: String) -> Vec<String> {
@@ -430,13 +391,7 @@ mv -f \"$T\" \"$P\" || exit 3; fi; exec sh \"$P\" \"$@\"' tssh {args}"
             let upload = format!("TSSH-UPLOAD {}", c.nonce);
             if let Some((start, end)) = find_marker(&c.buf, &upload) {
                 crate::log("uploading helper");
-                let mut payload = String::with_capacity(HELPER.len() + 16);
-                for line in HELPER.lines() {
-                    payload.push_str(line);
-                    payload.push('\n');
-                }
-                payload.push_str("TSSH-EOF\n");
-                c.pty.write(payload.as_bytes());
+                c.pty.write(remote::upload_payload().as_bytes());
                 c.buf.drain(start..end);
                 c.shown = c.shown.min(start);
             }

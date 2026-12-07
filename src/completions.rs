@@ -16,7 +16,7 @@ _tssh() {
     --backend=*) compset -P '*='; _values 'backend' tmux screen zellij; return ;;
     --*=*) return ;;
     --*)
-      compadd -- --session --backend --resume --help --version --completions
+      compadd -- --session --backend --resume --list --help --version --completions
       return ;;
   esac
   # Hand ssh's completer the command line without tssh's own options.
@@ -57,7 +57,7 @@ _tssh() {
     --completions) COMPREPLY=($(compgen -W 'bash zsh' -- "$cur")); return ;;
   esac
   if [[ $cur == --* ]]; then
-    COMPREPLY=($(compgen -W '--session --backend --resume --help --version --completions' -- "$cur"))
+    COMPREPLY=($(compgen -W '--session --backend --resume --list --help --version --completions' -- "$cur"))
     return
   fi
 

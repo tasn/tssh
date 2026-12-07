@@ -13,10 +13,11 @@ if [ -n "${FAKE_SSH_DENY_BATCH_FILE:-}" ] && [ -f "$FAKE_SSH_DENY_BATCH_FILE" ];
   printf "user@x's password: " >/dev/tty; stty -echo </dev/tty; IFS= read -r pw </dev/tty; stty echo </dev/tty; echo >/dev/tty
   [ -n "$pw" ] || { echo "Permission denied" >&2; exit 255; }
 fi
-agent=0
+agent=0 notty=0
 while [ $# -gt 0 ]; do
   case $1 in
     -A) agent=1; shift ;;
+    -T) notty=1; shift ;;
     -o|-p|-i|-J|-l|-F) shift 2 ;;
     -*) shift ;;
     *) break ;;
@@ -30,6 +31,10 @@ unset TMUX TMUX_PANE LC_ALL LC_CTYPE
 LANG=C
 SHELL=${FAKE_SSH_SHELL:-/bin/sh}
 export LANG SHELL
+if [ "$notty" = 1 ]; then
+  # -T: no remote pty, plain pipes (like "ssh -T").
+  cd "$HOME" && exec "$SHELL" -c "$cmd"
+fi
 if [ "$agent" = 1 ]; then
   sock=${FAKE_AGENT_DIR:-/tmp}/agent.$$
   python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(1e6)' "$sock" &

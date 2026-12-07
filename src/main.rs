@@ -1,7 +1,9 @@
 mod app;
 mod args;
 mod completions;
+mod list;
 mod pty;
+mod remote;
 mod term;
 mod watch;
 
@@ -44,6 +46,10 @@ fn main() {
         }
         args::Parsed::Run(a) => a,
     };
+    if args.list {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+        std::process::exit(rt.block_on(list::run(&args)));
+    }
     if !term::is_tty(0) || !term::is_tty(1) {
         eprintln!("tssh: stdin and stdout must be a terminal");
         std::process::exit(2);

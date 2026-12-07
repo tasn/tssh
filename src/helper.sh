@@ -1,6 +1,7 @@
 # tssh server helper (POSIX sh). Cached at ~/.cache/tssh/helper-<hash>.sh and run as:
 #   sh helper.sh prepare ID BACKEND SESSION NONCE FRESH   (stdin/stdout: the ssh pty)
 #   sh helper.sh release ID BACKEND SESSION
+#   sh helper.sh list BACKEND NONCE   (tab-separated: name windows attached activity)
 # Exit codes: 3 = helper error. Never 255 (reserved by ssh for connection errors).
 # Keep this file free of "\r" and of lines longer than ~1000 bytes: it is uploaded
 # line by line over a tty in canonical mode.
@@ -117,10 +118,12 @@ agent_handoff() {
 # ---- backends ---------------------------------------------------------------
 
 # SESSION is either a shared, named session (tssh -s NAME) or the invocation's
-# own tssh-<ID>; either way all clients attach to the session itself.
+# own tssh-<ID>; either way all clients attach to the session itself. Sessions
+# used through tssh are tagged @tssh=1, which is what "tssh --list" shows.
 tmux_ensure() {
   tmux has-session -t "=$S" 2>/dev/null ||
     tmux new-session -d -s "$S" || die "cannot create tmux session $S"
+  tmux set-option -t "$S:" @tssh 1 >/dev/null 2>&1
 }
 tmux_attach() { exec tmux attach-session -t "=$S"; }
 
@@ -216,11 +219,46 @@ cmd_release() {
   unlock
 }
 
+# Sessions tssh knows about, between markers (rc files may print to stdout).
+# Runs in the login shell like prepare, so PATH finds the multiplexer.
+cmd_list() {
+  [ $# -eq 2 ] || die "usage: list BACKEND NONCE"
+  B=$1 NONCE=$2
+  valid_id "$NONCE" || die "bad nonce"
+  case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
+  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-list $*" </dev/null 2>/dev/null
+}
+
+cmd_login_list() {
+  B=$1 NONCE=$2
+  tab=$(printf '\t')
+  echo "TSSH-LIST $NONCE $(date +%s)"
+  case $B in
+  tmux)
+    # Space-separated (tmux turns tabs into "_"); tagged names are [A-Za-z0-9_-].
+    tmux list-sessions -F '#{@tssh} #{session_windows} #{session_attached} #{session_activity} #{session_name}' 2>/dev/null |
+      while read -r t w a act name; do
+        [ "$t" = 1 ] && echo "$name$tab$w$tab$a$tab$act"
+      done
+    ;;
+  screen)
+    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-/ {
+      n = $1; sub(/^[0-9]+\./, "", n); print n t "-" t (/\(Attached\)/ ? 1 : 0) t "-" }'
+    ;;
+  zellij)
+    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-/ { print $1 t "-" t "-" t "-" }'
+    ;;
+  esac
+  echo "TSSH-LIST-END $NONCE"
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
 prepare) cmd_prepare "$@" ;;
 login-prepare) cmd_login_prepare "$@" ;;
 release) cmd_release "$@" ;;
+list) cmd_list "$@" ;;
+login-list) cmd_login_list "$@" ;;
 *) die "unknown command: $cmd" ;;
 esac

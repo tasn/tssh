@@ -48,8 +48,10 @@ start_env() { # NAME VAR=VALUE ARGS...
   O new-session -d -x 100 -y 30 -s "$n" "env $e $TSSH $*; echo EXITED \$?; sleep 600"
 }
 # The relay process (fake ssh, or the script(1) it execs) for a session name.
+# Its process group, so "kill -SIG -$(relay_pid ...)" hits the whole connection
+# and leaves no orphans behind.
 relay_pid() {
-  ps -eo pid=,args= | grep -E "^ *[0-9]+ (/bin/sh [^ ]*fake-ssh|script -qefc) " |
+  ps -eo pgid=,args= | grep -E "^ *[0-9]+ (/bin/sh [^ ]*fake-ssh|script -qefc) " |
     grep "tmux $1 " | awk '{print $1}' | head -1
 }
 type_line() { O send-keys -t "$1" "$2" Enter; }
@@ -115,7 +117,7 @@ check "only rejoin skipped bootstrap" "[ \$(grep -c 'bootstrap=false' $TSSH_LOG)
 
 # 3. Dead link with the network down, then back.
 touch "$W/fail"
-kill -9 "$(relay_pid main)"
+kill -9 -"$(relay_pid main)"
 check "status line shown while down" "wait_for 'screen_of a | grep -q \"reconnecting to host\"' 3"
 rm -f "$W/fail"
 check "reconnects when network returns" "wait_for 'grep -q \"switching to .*(Some(Dead))\" $TSSH_LOG' 6"
@@ -155,7 +157,7 @@ d2_s=$(tsess | grep -v "$d1_s")
 O send-keys -t d1 C-b c
 check "default: sessions have separate windows" "wait_for '[ \$(I list-windows -t =$d1_s | wc -l) -eq 2 ] && [ \$(I list-windows -t =$d2_s | wc -l) -eq 1 ]' 3"
 : >"$TSSH_LOG"
-kill -9 "$(relay_pid "$d1_s")"
+kill -9 -"$(relay_pid "$d1_s")"
 check "default: reconnect returns to the same session" "wait_for 'grep -q \"^.* attached\$\" $TSSH_LOG && [ \$(tsess | wc -l) -eq 2 ] && I list-clients -t =$d1_s | grep -q .' 6"
 O send-keys -t d1 C-b d
 check "default: detach exits 0" "wait_for 'screen_of d1 | grep -q \"EXITED 0\"' 4"
@@ -164,15 +166,35 @@ start d3 --resume "${d1_s#tssh-}" host
 check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 for d in d2 d3; do O send-keys -t $d C-b d; done
 
-# 6. Cached helper deleted: rejoin falls back to bootstrap.
+# 5c. --list shows only sessions used through tssh, with the command to rejoin
+# each. Works with no cached helper (uploaded over stdin) and with a chatty profile.
+I new-session -d -s not-tssh
+rm -f "$C"/helper-*.sh
+echo 'echo "welcome to the server"' >>"$HOME/.profile"
+"$TSSH" --list host >"$W/list.out" 2>"$W/list.err"
+list_rc=$?
+check "list: exits 0" "[ $list_rc -eq 0 ]"
+check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *WINDOWS  *ATTACHED  *ACTIVE  *REJOIN'"
+check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
+check "list: named session with -s command" "grep -q '^main .* tssh -s main host\$' $W/list.out"
+check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
+check "list: profile output filtered" "! grep -q welcome $W/list.out"
+check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
+"$TSSH" -A -p 22 --list host >"$W/list2.out" 2>&1
+check "list: rejoin keeps ssh options" "grep -q 'tssh --resume ${d1_s#tssh-} -A -p 22 host\$' $W/list2.out"
+sed -i '/welcome to the server/d' "$HOME/.profile"
+I kill-session -t =not-tssh
+
+# 6. Cached helper deleted: rejoin falls back to bootstrap. (Drop the connection
+# rather than SIGUSR1: any tmux redraw would count as recovery and abort the switch.)
 rm -f "$C"/helper-*.sh
 : >"$TSSH_LOG"
-kill -USR1 "$A_PID"
+kill -9 -"$(relay_pid main)"
 check "missing cache re-bootstraps" "wait_for 'grep -q \"uploading helper\" $TSSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 5"
 
 # 7. Batch auth failure: one foreground attempt shows the prompt.
 touch "$W/deny"
-kill -9 "$(relay_pid main)"
+kill -9 -"$(relay_pid main)"
 check "password prompt shown" "wait_for 'screen_of a | grep -q \"password:\"' 5"
 : >"$TSSH_LOG"
 O send-keys -t a 'secret' Enter
@@ -197,5 +219,5 @@ type_line x 'exit 0'
 check "shell exit ends tssh with 0" "wait_for 'screen_of x | grep -q \"EXITED 0\"' 4"
 
 echo
-if [ "$fails" -eq 0 ]; then echo "all passed"; else echo "$fails failed (log: kept below)"; logs | tail -30; fi
+if [ "$fails" -eq 0 ]; then echo "all passed"; else echo "$fails failed (log: kept below)"; logs | tail -80; fi
 [ "$fails" -eq 0 ]
