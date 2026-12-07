@@ -2,6 +2,7 @@
 #   sh helper.sh prepare ID BACKEND SESSION NONCE FRESH   (stdin/stdout: the ssh pty)
 #   sh helper.sh release ID BACKEND SESSION
 #   sh helper.sh list BACKEND NONCE   (tab-separated: name windows attached activity)
+#   sh helper.sh pick BACKEND NONCE   (list, then "pick NONCE ID SESSION" -> prepare)
 # Exit codes: 3 = helper error. Never 255 (reserved by ssh for connection errors).
 # Keep this file free of "\r" and of lines longer than ~1000 bytes: it is uploaded
 # line by line over a tty in canonical mode.
@@ -117,8 +118,8 @@ agent_handoff() {
 
 # ---- backends ---------------------------------------------------------------
 
-# SESSION is either a shared, named session (tssh -s NAME) or the invocation's
-# own tssh-<ID>; either way all clients attach to the session itself.
+# SESSION is either a shared, named session (tssh -s NAME: tssh-NAME) or the
+# invocation's own tssh-<ID>; either way all clients attach to the session itself.
 tmux_ensure() {
   tmux has-session -t "=$S" 2>/dev/null ||
     tmux new-session -d -s "$S" || die "cannot create tmux session $S"
@@ -217,40 +218,76 @@ cmd_release() {
   unlock
 }
 
-# The sessions tssh created (tssh-<16 hex ID>; not -s sessions), between markers (rc files may print to stdout).
-# Runs in the login shell like prepare, so PATH finds the multiplexer.
-cmd_list() {
-  [ $# -eq 2 ] || die "usage: list BACKEND NONCE"
-  B=$1 NONCE=$2
-  valid_id "$NONCE" || die "bad nonce"
-  case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
-  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-list $*" </dev/null 2>/dev/null
-}
-
-cmd_login_list() {
-  B=$1 NONCE=$2
+# The sessions tssh created (tssh-<ID> and tssh-NAME), between markers (rc files may print to stdout).
+list_sessions() {
   tab=$(printf '\t')
   echo "TSSH-LIST $NONCE $(date +%s)"
   case $B in
   tmux)
     # Space-separated (tmux turns tabs into "_"), name last.
-    h='[0-9a-f]'
-    h4=$h$h$h$h
     tmux list-sessions -F '#{session_windows} #{session_attached} #{session_activity} #{session_name}' 2>/dev/null |
       while read -r w a act name; do
-        # shellcheck disable=SC2254
-        case $name in tssh-$h4$h4$h4$h4) echo "$name$tab$w$tab$a$tab$act" ;; esac
+        case $name in tssh-*[!A-Za-z0-9_-]*) ;; tssh-?*) echo "$name$tab$w$tab$a$tab$act" ;; esac
       done
     ;;
   screen)
-    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-[0-9a-f]+$/ {
+    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-[A-Za-z0-9_-]+$/ {
       n = $1; sub(/^[0-9]+\./, "", n); print n t "-" t (/\(Attached\)/ ? 1 : 0) t "-" }'
     ;;
   zellij)
-    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-[0-9a-f]+$/ { print $1 t "-" t "-" t "-" }'
+    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-[A-Za-z0-9_-]+$/ { print $1 t "-" t "-" t "-" }'
     ;;
   esac
   echo "TSSH-LIST-END $NONCE"
+}
+
+list_args() {
+  [ $# -eq 2 ] || die "usage: $cmd BACKEND NONCE"
+  B=$1 NONCE=$2
+  valid_id "$NONCE" || die "bad nonce"
+  case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
+}
+
+# Runs in the login shell like prepare, so PATH finds the multiplexer.
+cmd_list() {
+  list_args "$@"
+  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-list $*" </dev/null 2>/dev/null
+}
+
+cmd_login_list() {
+  list_args "$@"
+  list_sessions
+}
+
+# tssh --resume without an ID: list the sessions, let the client choose one,
+# then continue as prepare (in the same login shell, over the same connection).
+cmd_pick() {
+  list_args "$@"
+  TSSH_FWD_SOCK=${SSH_AUTH_SOCK:-}
+  export TSSH_FWD_SOCK
+  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-pick $*"
+}
+
+cmd_login_pick() {
+  list_args "$@"
+  command -v "$B" >/dev/null 2>&1 || die "$B is not installed on this server"
+  stty -echo 2>/dev/null
+  list_sessions
+  echo "TSSH-PICK $NONCE"
+  set -f
+  while :; do
+    IFS= read -r answer || exit 0
+    case $answer in
+    "pick $NONCE "*)
+      # shellcheck disable=SC2086
+      set -- $answer
+      set +f
+      [ $# -eq 4 ] || die "bad pick"
+      cmd_login_prepare "$3" "$B" "$4" "$NONCE" 1
+      ;;
+    "abort $NONCE"*) exit 0 ;;
+    esac
+  done
 }
 
 cmd=${1:-}
@@ -261,5 +298,7 @@ login-prepare) cmd_login_prepare "$@" ;;
 release) cmd_release "$@" ;;
 list) cmd_list "$@" ;;
 login-list) cmd_login_list "$@" ;;
+pick) cmd_pick "$@" ;;
+login-pick) cmd_login_pick "$@" ;;
 *) die "unknown command: $cmd" ;;
 esac

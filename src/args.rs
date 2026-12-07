@@ -27,12 +27,14 @@ impl Backend {
 pub struct Args {
     pub ssh_opts: Vec<String>,
     pub host: String,
-    /// Named session to share; None: a new session per invocation (`tssh-<ID>`).
+    /// Named session to share (`tssh-NAME`); None: a new session per invocation (`tssh-<ID>`).
     pub session: Option<String>,
     pub backend: Backend,
     /// Given with -b/--backend (otherwise the config file may choose).
     pub backend_set: bool,
     pub resume: Option<String>,
+    /// `--resume` without an ID: choose from the server's sessions.
+    pub pick: bool,
     /// `--list`: print the server's tssh sessions instead of connecting.
     pub list: bool,
 }
@@ -60,17 +62,18 @@ impl fmt::Display for ArgError {
 }
 
 pub const USAGE: &str = "\
-usage: tssh [ssh options] [-s session] [-b tmux|screen|zellij] [--resume ID] host
+usage: tssh [ssh options] [-s session] [-b tmux|screen|zellij] [--resume [ID]] host
        tssh [ssh options] [-b tmux|screen|zellij] --list host
 
 Persistent SSH sessions backed by tmux, screen or zellij, reconnecting
 instantly after network changes, drops and sleep.
 
-  -s, --session NAME   attach to (or create) a named, shared session [A-Za-z0-9_-]
+  -s, --session NAME   attach to (or create) the shared session tssh-NAME [A-Za-z0-9_-]
                        default: a new session per invocation, tssh-<ID>
   -b, --backend NAME   tmux (default), screen or zellij; default settable in
                        ~/.config/tssh/config.toml (top level or [host.NAME])
-      --resume ID      reconnect as an earlier invocation (its tssh-<ID> session)
+      --resume [ID]    reconnect as an earlier invocation (its tssh-<ID> session);
+                       without ID, choose from the server's tssh sessions
       --list           list the server's tssh sessions and how to rejoin them
   -h, --help           show this help
   -V, --version        show version
@@ -106,13 +109,14 @@ fn parse_backend(s: &str) -> Result<Backend, ArgError> {
 }
 
 pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError> {
-    let mut it = argv.into_iter();
+    let mut it = argv.into_iter().peekable();
     let mut ssh_opts = Vec::new();
     let mut host: Option<String> = None;
     let mut session: Option<String> = None;
     let mut backend: Option<Backend> = None;
     let mut resume = None;
     let mut list = false;
+    let mut pick = false;
 
     let need = |it: &mut dyn Iterator<Item = String>, what: &str| {
         it.next().ok_or_else(|| ArgError(format!("option {what} needs an argument")))
@@ -138,6 +142,14 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                 "help" => return Ok(Parsed::Help),
                 "version" => return Ok(Parsed::Version),
                 "list" => list = true,
+                "resume" if inline.is_none() => {
+                    // The ID is optional: without one, pick interactively.
+                    if it.peek().is_some_and(|v| valid_id(v)) {
+                        resume = it.next();
+                    } else {
+                        pick = true;
+                    }
+                }
                 "completions" => {
                     let v = match inline {
                         Some(v) => v,
@@ -219,8 +231,11 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         && !valid_id(r) {
             return Err(ArgError(format!("invalid --resume ID '{r}' (16 hex digits)")));
         }
-    if list && (session.is_some() || resume.is_some()) {
+    if list && (session.is_some() || resume.is_some() || pick) {
         return Err(ArgError("--list can't be combined with --session or --resume".into()));
+    }
+    if session.is_some() && (resume.is_some() || pick) {
+        return Err(ArgError("--session can't be combined with --resume".into()));
     }
     Ok(Parsed::Run(Args {
         ssh_opts,
@@ -229,6 +244,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         backend: backend.unwrap_or(Backend::Tmux),
         backend_set: backend.is_some(),
         resume,
+        pick,
         list,
     }))
 }
@@ -276,6 +292,19 @@ mod tests {
         assert!(a.list);
         assert_eq!(a.ssh_opts, vec!["-A"]);
         assert!(parse(["--list", "-s", "x", "h"].iter().map(|s| s.to_string())).is_err());
+    }
+
+    #[test]
+    fn resume() {
+        let a = run(&["--resume", "0123456789abcdef", "h"]);
+        assert_eq!(a.resume.as_deref(), Some("0123456789abcdef"));
+        assert!(!a.pick);
+        let a = run(&["--resume", "h"]);
+        assert!(a.pick && a.resume.is_none());
+        assert_eq!(a.host, "h");
+        let a = run(&["h", "--resume"]);
+        assert!(a.pick);
+        assert!(parse(["--resume", "-s", "x", "h"].iter().map(|s| s.to_string())).is_err());
     }
 
     #[test]

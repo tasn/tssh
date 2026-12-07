@@ -9,7 +9,6 @@ _tssh() {
   case $prev in
     -b|--backend) _values 'backend' tmux screen zellij; return ;;
     -s|--session) _message 'session name'; return ;;
-    --resume) _message 'connection ID (16 hex digits)'; return ;;
     --completions) _values 'shell' zsh bash; return ;;
   esac
   case $PREFIX in
@@ -26,8 +25,16 @@ _tssh() {
   while (( i <= $#words )); do
     if (( i < CURRENT )); then
       case $words[i] in
-        -s|-b|--session|--backend|--resume)
+        -s|-b|--session|--backend)
           (( i += 2, cur -= 2 )); (( cur < 2 )) && cur=2; continue ;;
+        --resume)
+          # The ID is optional.
+          if (( i + 1 < CURRENT )) && [[ $words[i+1] =~ '^[0-9a-f]{16}$' ]]; then
+            (( i += 2, cur -= 2 ))
+          else
+            (( i++, cur-- ))
+          fi
+          continue ;;
         --session=*|--backend=*|--resume=*)
           (( i++, cur-- )); continue ;;
       esac
@@ -53,7 +60,7 @@ _tssh() {
   if [[ $cur == = ]]; then cur=; elif [[ $prev == = ]]; then prev=${COMP_WORDS[COMP_CWORD-2]}; fi
   case $prev in
     -b|--backend) COMPREPLY=($(compgen -W 'tmux screen zellij' -- "$cur")); return ;;
-    -s|--session|--resume) COMPREPLY=(); return ;;
+    -s|--session) COMPREPLY=(); return ;;
     --completions) COMPREPLY=($(compgen -W 'bash zsh' -- "$cur")); return ;;
   esac
   if [[ $cur == --* ]]; then
@@ -78,8 +85,12 @@ _tssh() {
   for ((i = 1; i < n; i++)); do
     if ((i < cword)); then
       case ${COMP_WORDS[i]} in
-        -s|-b|--session|--backend|--resume)
+        -s|-b|--session|--backend)
           if [[ ${COMP_WORDS[i+1]} == = ]]; then ((i += 2)); else ((i += 1)); fi
+          continue ;;
+        --resume)
+          # The ID is optional.
+          if ((i + 1 < cword)) && [[ ${COMP_WORDS[i+1]} =~ ^[0-9a-f]{16}$ ]]; then ((i += 1)); fi
           continue ;;
         --session=*|--backend=*|--resume=*) continue ;;
       esac

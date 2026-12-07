@@ -50,9 +50,10 @@ start_env() { # NAME VAR=VALUE ARGS...
 # The relay process (fake ssh, or the script(1) it execs) for a session name.
 # Its process group, so "kill -SIG -$(relay_pid ...)" hits the whole connection
 # and leaves no orphans behind.
-relay_pid() {
+relay_pid() { relay_pid_of "tmux $1 "; }
+relay_pid_of() { # STRING in the command line
   ps -eo pgid=,args= | grep -E "^ *[0-9]+ (/bin/sh [^ ]*fake-ssh|script -qefc) " |
-    grep "tmux $1 " | awk '{print $1}' | head -1
+    grep -F -- "$1" | awk '{print $1}' | head -1
 }
 type_line() { O send-keys -t "$1" "$2" Enter; }
 logs() { cat "$TSSH_LOG"; }
@@ -61,13 +62,13 @@ echo "workdir: $W"
 
 # 1. First join uploads the helper in-band and attaches.
 start a -A host -s main
-check "first join attaches" "wait_for 'I ls 2>/dev/null | grep -q \"^main: .*(attached)\"' 5"
+check "first join attaches" "wait_for 'I ls 2>/dev/null | grep -q \"^tssh-main: .*(attached)\"' 5"
 A_PID=$(pgrep -n -x tssh)
 check "helper uploaded to cache" "ls $C/helper-*.sh >/dev/null 2>&1"
 check "cached helper identical to embedded" "cmp -s $C/helper-*.sh $ROOT/src/helper.sh"
 type_line a 'echo SOCK=$SSH_AUTH_SOCK'
-check "pane sees the stable agent link" "wait_for 'screen_of a | grep -q \"SOCK=$C/agent-tmux-main\"' 3"
-check "agent link points at a live socket" "[ -S $C/agent-tmux-main ]"
+check "pane sees the stable agent link" "wait_for 'screen_of a | grep -q \"SOCK=$C/agent-tmux-tssh-main\"' 3"
+check "agent link points at a live socket" "[ -S $C/agent-tmux-tssh-main ]"
 
 # 1b. The multiplexer client runs in the user's login + interactive shell, exactly
 # like "ssh host": profile and rc files loaded, locale from them (fake sshd gives
@@ -88,36 +89,36 @@ RC
 for sh in zsh bash; do
   shp=$(command -v $sh) || { echo "skip $sh (not installed)"; continue; }
   start_env "l$sh" "FAKE_SSH_SHELL=$shp" -A host -s "l$sh"
-  if ! wait_for "I ls 2>/dev/null | grep -q \"^l$sh: .*(attached)\"" 5; then
+  if ! wait_for "I ls 2>/dev/null | grep -q \"^tssh-l$sh: .*(attached)\"" 5; then
     bad "$sh: attaches"
     continue
   fi
-  wait_for "[ -f $C/agent-tmux-l$sh.owner ]" 3
-  id=$(cat "$C/agent-tmux-l$sh.owner")
+  wait_for "[ -f $C/agent-tmux-tssh-l$sh.owner ]" 3
+  id=$(cat "$C/agent-tmux-tssh-l$sh.owner")
   envf=/proc/$(cat "$C/$id.pid")/environ
   check "$sh: client env has profile vars" "tr '\\0' '\\n' <$envf | grep -qx TSSH_T_PROFILE=$sh"
   check "$sh: client env has rc vars" "tr '\\0' '\\n' <$envf | grep -qx TSSH_T_RC=$sh"
   check "$sh: client locale from profile" "tr '\\0' '\\n' <$envf | grep -qx LANG=en_US.UTF-8"
   type_line "l$sh" "clear; printf '[10:31] \\360\\237\\214\\220 host ~ \\342\\235\\257\\n'"
   check "$sh: UTF-8 prompt renders" "wait_for 'screen_of l$sh | grep -q \"^.10:31. 🌐 host ~ ❯\"' 3"
-  check "$sh: agent link uses the forwarded socket" "[ -S $C/agent-tmux-l$sh ]"
+  check "$sh: agent link uses the forwarded socket" "[ -S $C/agent-tmux-tssh-l$sh ]"
   O send-keys -t "l$sh" C-b d
 done
 
 # 2. Hang: freeze the relay, type, expect a switch.
-first_sock=$(readlink "$C/agent-tmux-main")
-kill -STOP -"$(relay_pid main)"
+first_sock=$(readlink "$C/agent-tmux-tssh-main")
+kill -STOP -"$(relay_pid tssh-main)"
 type_line a 'echo typed-into-hang'
 check "unanswered input triggers switch" "wait_for 'grep -q \"switching to conn 2 (Some(Unanswered))\" $TSSH_LOG' 5"
 check "attached again" "wait_for '[ \$(grep -c \"^.* attached\$\" $TSSH_LOG) -ge 2 ]' 3"
 type_line a 'clear; echo alive-after-hang'
 check "session usable after switch" "wait_for 'screen_of a | grep -q \"^alive-after-hang\"' 3"
-check "agent link repointed" "[ \"\$(readlink $C/agent-tmux-main)\" != \"$first_sock\" ] && [ -S $C/agent-tmux-main ]"
+check "agent link repointed" "[ \"\$(readlink $C/agent-tmux-tssh-main)\" != \"$first_sock\" ] && [ -S $C/agent-tmux-tssh-main ]"
 check "only rejoin skipped bootstrap" "[ \$(grep -c 'bootstrap=false' $TSSH_LOG) -ge 1 ]"
 
 # 3. Dead link with the network down, then back.
 touch "$W/fail"
-kill -9 -"$(relay_pid main)"
+kill -9 -"$(relay_pid tssh-main)"
 check "status line shown while down" "wait_for 'screen_of a | grep -q \"reconnecting to host\"' 3"
 rm -f "$W/fail"
 check "reconnects when network returns" "wait_for 'grep -q \"switching to .*(Some(Dead))\" $TSSH_LOG' 6"
@@ -131,19 +132,19 @@ kill -USR1 "$A_PID"
 check "busy active: candidate aborted" "wait_for 'grep -q \"aborting candidate\" $TSSH_LOG' 4"
 O send-keys -t a C-c
 
-# 5. A second invocation with the same -s name joins the same session as a second
+# 5. -s main is tmux session tssh-main. A second invocation with the same -s name joins the same session as a second
 # client, and owns the agent; A's reconnect doesn't steal it.
 start b -A host -s main
-check "same -s name: two clients on one session" "wait_for '[ \$(I list-clients -t =main | wc -l) -eq 2 ]' 5"
-check "same -s name: no extra session" "[ \$(I ls | grep -c '^main') -eq 1 ]"
-b_id=$(cat "$C/agent-tmux-main.owner")
+check "same -s name: two clients on one session" "wait_for '[ \$(I list-clients -t =tssh-main | wc -l) -eq 2 ]' 5"
+check "same -s name: no extra session" "[ \$(I ls | grep -c '^tssh-main:') -eq 1 ]"
+b_id=$(cat "$C/agent-tmux-tssh-main.owner")
 kill -USR1 "$A_PID"
 sleep 1.5
-check "first invocation's reconnect keeps B as owner" "[ \"\$(cat $C/agent-tmux-main.owner)\" = $b_id ]"
+check "first invocation's reconnect keeps B as owner" "[ \"\$(cat $C/agent-tmux-tssh-main.owner)\" = $b_id ]"
 O send-keys -t b C-b d
 check "detach exits 0" "wait_for 'screen_of b | grep -q \"EXITED 0\"' 4"
-check "named session kept after B detaches" "[ \$(I list-clients -t =main | wc -l) -eq 1 ]"
-check "agent link handed back to A" "[ \"\$(cat $C/agent-tmux-main.owner)\" != $b_id ] && [ -S $C/agent-tmux-main ]"
+check "named session kept after B detaches" "[ \$(I list-clients -t =tssh-main | wc -l) -eq 1 ]"
+check "agent link handed back to A" "[ \"\$(cat $C/agent-tmux-tssh-main.owner)\" != $b_id ] && [ -S $C/agent-tmux-tssh-main ]"
 
 # 5b. Without -s, every invocation gets its own session (own windows); reconnects
 # return to it; detaching keeps it; --resume gets back to it.
@@ -166,8 +167,8 @@ start d3 --resume "${d1_s#tssh-}" host
 check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 for d in d2 d3; do O send-keys -t $d C-b d; done
 
-# 5c. --list shows only the sessions tssh created (tssh-<ID>), with the command
-# to rejoin each; -s sessions and other tmux sessions are not listed. Works with no cached helper (uploaded over stdin) and with a chatty profile.
+# 5c. --list shows only the sessions tssh created (tssh-<ID> and tssh-NAME), with
+# the command to rejoin each; other tmux sessions are not listed. Works with no cached helper (uploaded over stdin) and with a chatty profile.
 I new-session -d -s not-tssh
 rm -f "$C"/helper-*.sh
 echo 'echo "welcome to the server"' >>"$HOME/.profile"
@@ -176,25 +177,46 @@ list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
 check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *WINDOWS  *ATTACHED  *ACTIVE  *REJOIN'"
 check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
-check "list: -s sessions not listed" "! grep -q '^main ' $W/list.out"
+check "list: -s session with -s command" "grep -q '^tssh-main .* tssh -s main host\$' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
 "$TSSH" -A -p 22 --list host >"$W/list2.out" 2>&1
 check "list: rejoin keeps ssh options" "grep -q 'tssh --resume ${d1_s#tssh-} -A -p 22 host\$' $W/list2.out"
 sed -i '/welcome to the server/d' "$HOME/.profile"
+
+# 5d. --resume without an ID lists the sessions over the same connection and
+# resumes the chosen one; a lost connection that can't come back prints how to rejoin.
+n_prep=$(grep -c "prepare ${d1_s#tssh-} " "$FAKE_SSH_LOG")
+start p --resume host
+check "pick: menu shown" "wait_for 'screen_of p | grep -q \"Resume which session?\"' 5"
+check "pick: other tmux sessions hidden" "! screen_of p | grep -q not-tssh"
+pick_n=$(screen_of p | grep " $d1_s " | sed 's/^ *\([0-9]*\)).*/\1/')
+O send-keys -t p "$pick_n" Enter
+check "pick: resumes the chosen session" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
+check "pick: one ssh connection" "[ \$(grep -c 'fake-ssh.*pick tmux' $FAKE_SSH_LOG) -eq 1 ] && [ \$(grep -c \"prepare ${d1_s#tssh-} \" $FAKE_SSH_LOG) -eq $n_prep ]"
+touch "$W/deny"
+kill -9 -"$(relay_pid_of " pick tmux ")"
+check "lost: password prompt shown" "wait_for 'screen_of p | grep -q \"password:\"' 5"
+O send-keys -t p Enter
+check "lost: prints how to rejoin" "wait_for 'screen_of p | grep -q \"EXITED 255\"' 4 && screen_of p | grep -q '^To rejoin run: tssh --resume ${d1_s#tssh-} host\$'"
+rm -f "$W/deny"
+start p2 --resume host
+wait_for 'screen_of p2 | grep -q "Resume which session?"' 5
+O send-keys -t p2 q
+check "pick: q quits" "wait_for 'screen_of p2 | grep -q \"EXITED 1\"' 4"
 I kill-session -t =not-tssh
 
 # 6. Cached helper deleted: rejoin falls back to bootstrap. (Drop the connection
 # rather than SIGUSR1: any tmux redraw would count as recovery and abort the switch.)
 rm -f "$C"/helper-*.sh
 : >"$TSSH_LOG"
-kill -9 -"$(relay_pid main)"
+kill -9 -"$(relay_pid tssh-main)"
 check "missing cache re-bootstraps" "wait_for 'grep -q \"uploading helper\" $TSSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 5"
 
 # 7. Batch auth failure: one foreground attempt shows the prompt.
 touch "$W/deny"
-kill -9 -"$(relay_pid main)"
+kill -9 -"$(relay_pid tssh-main)"
 check "password prompt shown" "wait_for 'screen_of a | grep -q \"password:\"' 5"
 : >"$TSSH_LOG"
 O send-keys -t a 'secret' Enter
@@ -224,7 +246,7 @@ check "config: top-level backend" "wait_for 'screen_of c1 | grep -q \"zellij is 
 start_env c2 "TSSH_CONFIG=$W/config.toml" -b screen host
 check "config: -b overrides it" "wait_for 'screen_of c2 | grep -q \"screen is not installed\"' 4"
 start_env c3 "TSSH_CONFIG=$W/config.toml" me@tmuxhost -s cfg
-check "config: [host] section (matched after user@)" "wait_for 'I ls 2>/dev/null | grep -q \"^cfg: .*(attached)\"' 5"
+check "config: [host] section (matched after user@)" "wait_for 'I ls 2>/dev/null | grep -q \"^tssh-cfg: .*(attached)\"' 5"
 O send-keys -t c3 C-b d
 echo 'backnd = "tmux"' >"$W/bad.toml"
 TSSH_CONFIG="$W/bad.toml" "$TSSH" host >/dev/null 2>"$W/bad.err"
@@ -233,7 +255,7 @@ check "config: unknown key is an error" "[ $bad_rc -eq 2 ] && grep -q 'bad.toml'
 
 # 9. Shell exit ends tssh cleanly.
 start x host -s solo
-wait_for 'I ls 2>/dev/null | grep -q "^solo: .*(attached)"' 5
+wait_for 'I ls 2>/dev/null | grep -q "^tssh-solo: .*(attached)"' 5
 type_line x 'exit 0'
 check "shell exit ends tssh with 0" "wait_for 'screen_of x | grep -q \"EXITED 0\"' 4"
 

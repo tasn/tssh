@@ -74,8 +74,13 @@ pub struct App {
     args: Args,
     ssh: String,
     conn_id: String,
-    /// Multiplexer session: the named one, or this invocation's own `tssh-<ID>`.
+    /// Multiplexer session: `tssh-NAME` for -s NAME, or this invocation's own `tssh-<ID>`.
     session: String,
+    /// `--resume` without an ID: the first connection lists the sessions to choose from.
+    pick_pending: bool,
+    /// The sessions on offer while the user is choosing, and what they typed.
+    picking: Option<Vec<String>>,
+    pick_input: String,
     helper_path: String,
     tx: mpsc::UnboundedSender<Ev>,
     pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>,
@@ -140,9 +145,12 @@ fn expects_echo(b: &[u8]) -> bool {
 impl App {
     fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
         let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(8));
-        let session = args.session.clone().unwrap_or_else(|| format!("tssh-{conn_id}"));
+        let session = format!("tssh-{}", args.session.as_deref().unwrap_or(&conn_id));
         App {
             session,
+            pick_pending: args.pick,
+            picking: None,
+            pick_input: String::new(),
             ssh: std::env::var("TSSH_SSH").unwrap_or_else(|_| "ssh".into()),
             helper_path: remote::helper_path(),
             args,
@@ -173,6 +181,9 @@ impl App {
     // ---- ssh command lines --------------------------------------------------
 
     fn prepare_args(&self, nonce: &str) -> String {
+        if self.pick_pending {
+            return format!("pick {} {nonce}", self.args.backend.name());
+        }
         let fresh = if self.attached_once { 0 } else { 1 };
         format!(
             "prepare {} {} {} {} {}",
@@ -397,10 +408,11 @@ impl App {
             }
             let ready = format!("TSSH-READY {}", c.nonce);
             let found = find_marker(&c.buf, &ready);
+            let list_at = find(&c.buf, format!("TSSH-LIST {}", c.nonce).as_bytes());
             if c.foreground {
                 // Show everything except our markers (and a possible marker prefix at the end).
-                let limit = match found {
-                    Some((start, _)) => start,
+                let limit = match found.map(|f| f.0).or(list_at) {
+                    Some(start) => start,
                     None => {
                         let keep = "TSSH-UPLOAD ".len() + c.nonce.len() + 2;
                         let mut l = c.buf.len().saturating_sub(keep);
@@ -423,6 +435,94 @@ impl App {
             }
             if found.is_some() {
                 self.on_ready();
+                return;
+            }
+            if let Some(start) = list_at
+                && let Some((_, end)) = find_marker(&c.buf, &format!("TSSH-PICK {}", c.nonce))
+            {
+                let list = String::from_utf8_lossy(&c.buf[start..end]).into_owned();
+                c.buf.drain(..end);
+                c.shown = 0;
+                self.show_picker(&list);
+            }
+        }
+    }
+
+    // ---- --resume without an ID ---------------------------------------------
+
+    fn show_picker(&mut self, list: &str) {
+        let nonce = self.candidate.as_ref().unwrap().nonce.clone();
+        let Some((now, sessions)) = crate::list::parse(list, &nonce) else {
+            self.candidate.as_ref().unwrap().pty.write(format!("abort {nonce}\n").as_bytes());
+            return;
+        };
+        if sessions.is_empty() {
+            let _ = self.tx.send(Ev::Quit(-2));
+            self.last_error = format!("no tssh sessions on {}", self.args.host);
+            return;
+        }
+        let mut rows = vec![["", "SESSION", "WINDOWS", "ATTACHED", "ACTIVE"].map(String::from).to_vec()];
+        for (i, s) in sessions.iter().enumerate() {
+            let mut r = vec![format!("{})", i + 1)];
+            r.extend(crate::list::cells(now, s));
+            rows.push(r);
+        }
+        let mut out = String::new();
+        for l in crate::list::align(&rows) {
+            out.push_str(l.trim_end());
+            out.push_str("\r\n");
+        }
+        term::write_out(out.as_bytes());
+        self.picking = Some(sessions.into_iter().map(|s| s.name).collect());
+        self.pick_prompt();
+    }
+
+    fn pick_prompt(&self) {
+        let n = self.picking.as_ref().map_or(0, Vec::len);
+        let range = if n == 1 { "1".to_string() } else { format!("1-{n}") };
+        term::write_out(format!("Resume which session? [{range}] {}", self.pick_input).as_bytes());
+    }
+
+    fn on_pick_input(&mut self, data: &[u8]) {
+        for &b in data {
+            match b {
+                b'0'..=b'9' => {
+                    self.pick_input.push(b as char);
+                    term::write_out(&[b]);
+                }
+                0x7f | 0x08 => {
+                    if self.pick_input.pop().is_some() {
+                        term::write_out(b"\x08 \x08");
+                    }
+                }
+                b'\r' | b'\n' => {
+                    term::write_out(b"\r\n");
+                    let names = self.picking.as_ref().unwrap();
+                    let choice = self.pick_input.parse::<usize>().ok().filter(|&i| i >= 1 && i <= names.len());
+                    self.pick_input.clear();
+                    let Some(i) = choice else {
+                        self.pick_prompt();
+                        continue;
+                    };
+                    let name = names[i - 1].clone();
+                    self.picking = None;
+                    self.pick_pending = false;
+                    // An invocation's own session: become that invocation (as --resume ID).
+                    if let Some(id) = name.strip_prefix("tssh-").filter(|r| crate::args::valid_id(r)) {
+                        self.conn_id = id.to_string();
+                    }
+                    crate::log(&format!("picked {name}"));
+                    self.session = name;
+                    let c = self.candidate.as_ref().unwrap();
+                    c.pty.write(format!("pick {} {} {}\n", c.nonce, self.conn_id, self.session).as_bytes());
+                    return;
+                }
+                0x03 | 0x04 | b'q' => {
+                    term::write_out(b"\r\n");
+                    let _ = self.tx.send(Ev::Quit(-2));
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -504,6 +604,10 @@ impl App {
     }
 
     fn on_stdin(&mut self, data: Vec<u8>) {
+        if self.picking.is_some() {
+            self.on_pick_input(&data);
+            return;
+        }
         if let Some(c) = &self.candidate
             && c.foreground && c.phase == Phase::Preparing {
                 c.pty.write(&data);
@@ -519,9 +623,9 @@ impl App {
             Some(_) => self.input_queue.extend_from_slice(&data),
             None => {
                 if data.contains(&0x03) && self.attached_once {
-                    let id = self.conn_id.clone();
-                    let host = self.args.host.clone();
-                    self.last_error = format!("gave up; resume with: tssh --resume {id} {host}");
+                    if self.last_error.is_empty() {
+                        self.last_error = format!("cannot reconnect to {}", self.args.host);
+                    }
                     let _ = self.tx.send(Ev::Quit(-1));
                 }
             }
@@ -612,6 +716,10 @@ impl App {
         term::restore();
         if let Some(m) = msg {
             eprintln!("\r\ntssh: {m}");
+        }
+        if !release && self.attached_once {
+            // Lost it for good (auth failed, gave up...): the session is still there.
+            eprintln!("To rejoin run: {}", crate::list::join_command(&self.args, &self.session));
         }
         if release && self.attached_once {
             self.release().await;
@@ -790,6 +898,10 @@ pub async fn run(args: Args) -> i32 {
                 if app.attached_once {
                     app.suspect(Reason::Manual)
                 }
+            }
+            Ev::Quit(-2) => {
+                let msg = std::mem::take(&mut app.last_error);
+                app.shutdown(1, false, (!msg.is_empty()).then_some(msg)).await
             }
             Ev::Quit(-1) => {
                 let msg = std::mem::take(&mut app.last_error);

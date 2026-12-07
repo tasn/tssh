@@ -1,12 +1,13 @@
 //! `tssh --list host`: show the server's tssh sessions and how to rejoin each.
+//! Also the session table for `tssh --resume host` (see app.rs).
 
 use crate::args::{Args, Backend};
 use crate::remote;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct Session {
-    name: String,
+pub struct Session {
+    pub name: String,
     windows: String,
     attached: Option<bool>,
     activity: Option<u64>,
@@ -31,11 +32,12 @@ fn ago(now: u64, t: Option<u64>) -> String {
     }
 }
 
-/// The command that rejoins `s` (a `tssh-<ID>` session), with the same ssh options
-/// and backend as this call.
-fn join_command(args: &Args, s: &Session) -> String {
-    let id = s.name.strip_prefix("tssh-").unwrap_or(&s.name);
-    let mut v = vec!["tssh".to_string(), "--resume".into(), id.to_string()];
+/// The command that rejoins session `name`, with the same ssh options and backend
+/// as this call: `--resume ID` for an invocation's `tssh-<ID>`, `-s NAME` for `tssh-NAME`.
+pub fn join_command(args: &Args, name: &str) -> String {
+    let rest = name.strip_prefix("tssh-").unwrap_or(name);
+    let flag = if crate::args::valid_id(rest) { "--resume" } else { "-s" };
+    let mut v = vec!["tssh".to_string(), flag.into(), rest.to_string()];
     if args.backend != Backend::Tmux {
         v.extend(["-b".into(), args.backend.name().into()]);
     }
@@ -44,7 +46,9 @@ fn join_command(args: &Args, s: &Session) -> String {
     v.join(" ")
 }
 
-fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
+/// The session list between `TSSH-LIST <nonce>` and `TSSH-LIST-END <nonce>`,
+/// most recently active first.
+pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
     let begin = format!("TSSH-LIST {nonce} ");
     let end = format!("TSSH-LIST-END {nonce}");
     let mut lines = out.lines().map(|l| l.trim_end_matches('\r'));
@@ -52,6 +56,7 @@ fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
     let mut sessions = Vec::new();
     for l in lines {
         if l == end {
+            sessions.sort_by_key(|s: &Session| std::cmp::Reverse(s.activity));
             return Some((now, sessions));
         }
         let f: Vec<&str> = l.split('\t').collect();
@@ -66,6 +71,44 @@ fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
         });
     }
     None
+}
+
+/// SESSION, WINDOWS, ATTACHED, ACTIVE.
+pub fn cells(now: u64, s: &Session) -> Vec<String> {
+    vec![
+        s.name.clone(),
+        s.windows.clone(),
+        match s.attached {
+            Some(true) => "yes".into(),
+            Some(false) => "no".into(),
+            None => "-".into(),
+        },
+        ago(now, s.activity),
+    ]
+}
+
+/// Lines with every column but the last padded to its widest cell.
+pub fn align(rows: &[Vec<String>]) -> Vec<String> {
+    let mut width = Vec::new();
+    for r in rows {
+        width.resize(width.len().max(r.len()), 0);
+        for (w, c) in width.iter_mut().zip(r) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    rows.iter()
+        .map(|r| {
+            let mut l = String::new();
+            for (i, c) in r.iter().enumerate() {
+                if i + 1 < r.len() {
+                    l.push_str(&format!("{c:<w$}  ", w = width[i]));
+                } else {
+                    l.push_str(c);
+                }
+            }
+            l
+        })
+        .collect()
 }
 
 pub async fn run(args: &Args) -> i32 {
@@ -101,7 +144,7 @@ pub async fn run(args: &Args) -> i32 {
     let _ = stdout.read_to_end(&mut out).await;
     let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
 
-    let Some((now, mut sessions)) = parse(&String::from_utf8_lossy(&out), &nonce) else {
+    let Some((now, sessions)) = parse(&String::from_utf8_lossy(&out), &nonce) else {
         if code == 0 {
             eprintln!("tssh: no session list from {}", args.host);
             return 1;
@@ -112,44 +155,14 @@ pub async fn run(args: &Args) -> i32 {
         eprintln!("no tssh sessions on {}", args.host);
         return 0;
     }
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.activity));
-    let rows: Vec<[String; 5]> = sessions
-        .iter()
-        .map(|s| {
-            [
-                s.name.clone(),
-                s.windows.clone(),
-                match s.attached {
-                    Some(true) => "yes".into(),
-                    Some(false) => "no".into(),
-                    None => "-".into(),
-                },
-                ago(now, s.activity),
-                join_command(args, s),
-            ]
-        })
-        .collect();
-    let header = ["SESSION", "WINDOWS", "ATTACHED", "ACTIVE", "REJOIN"];
-    let mut width = header.map(str::len);
-    for r in &rows {
-        for (w, c) in width.iter_mut().zip(r.iter()) {
-            *w = (*w).max(c.len());
-        }
+    let mut rows = vec![["SESSION", "WINDOWS", "ATTACHED", "ACTIVE", "REJOIN"].map(String::from).to_vec()];
+    for s in &sessions {
+        let mut r = cells(now, s);
+        r.push(join_command(args, &s.name));
+        rows.push(r);
     }
-    let line = |cells: [&str; 5]| {
-        let mut l = String::new();
-        for (i, c) in cells.iter().enumerate() {
-            if i < 4 {
-                l.push_str(&format!("{c:<w$}  ", w = width[i]));
-            } else {
-                l.push_str(c);
-            }
-        }
+    for l in align(&rows) {
         println!("{l}");
-    };
-    line(header);
-    for r in &rows {
-        line([&r[0], &r[1], &r[2], &r[3], &r[4]]);
     }
     0
 }
@@ -164,8 +177,10 @@ mod tests {
         let (now, s) = parse(out, "n1").unwrap();
         assert_eq!(now, 1000);
         assert_eq!(s.len(), 2);
-        assert_eq!(ago(now, s[0].activity), "1m ago");
-        assert_eq!(s[1].attached, Some(true));
+        // Most recently active first.
+        assert_eq!(s[0].name, "work");
+        assert_eq!(s[0].attached, Some(true));
+        assert_eq!(ago(now, s[1].activity), "1m ago");
         assert!(parse("TSSH-LIST n1 1000\n", "n1").is_none());
     }
 
@@ -178,9 +193,10 @@ mod tests {
             backend: Backend::Tmux,
             backend_set: false,
             resume: None,
+            pick: false,
             list: true,
         };
-        let s = |n: &str| Session { name: n.into(), windows: "1".into(), attached: None, activity: None };
-        assert_eq!(join_command(&args, &s("tssh-0123456789abcdef")), "tssh --resume 0123456789abcdef -A -o 'User=a b' box");
+        assert_eq!(join_command(&args, "tssh-0123456789abcdef"), "tssh --resume 0123456789abcdef -A -o 'User=a b' box");
+        assert_eq!(join_command(&args, "tssh-work"), "tssh -s work -A -o 'User=a b' box");
     }
 }

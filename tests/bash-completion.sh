@@ -30,6 +30,8 @@ t 'screen' - tssh --backend = sc
 t "$hosts" '1|ssh al|ssh al|6|ssh al ssh' tssh -s work al
 t "$hosts" '3|ssh -p 22 al|ssh -p 22 al|12|ssh al 22' tssh --session = work -p 22 al
 t "$hosts" '2|ssh -A -|ssh -A -|8|ssh - -A' tssh -A -b tmux --resume 0123456789abcdef -
+t "$hosts" '1|ssh al|ssh al|6|ssh al ssh' tssh --resume al
+t "$hosts" '2|ssh -A al|ssh -A al|9|ssh al -A' tssh --resume -A al
 t '--session' - tssh --se
 t '' - tssh -s ''
 t 'bash zsh' - tssh --completions ''
