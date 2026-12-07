@@ -32,40 +32,120 @@ pub fn helper_path() -> String {
     format!("~/.cache/tssh/helper-{}.sh", helper_hash())
 }
 
+/// POSIX `cksum` of `data` (CRC-32, polynomial 0x04C11DB7, length appended), as the
+/// server's `cksum < file` prints it: "CRC LENGTH".
+fn posix_cksum(data: &[u8]) -> String {
+    fn step(crc: u32, b: u8) -> u32 {
+        let mut c = crc ^ (u32::from(b) << 24);
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
+        }
+        c
+    }
+    let mut crc = data.iter().fold(0, |c, &b| step(c, b));
+    let mut n = data.len();
+    while n > 0 {
+        crc = step(crc, n as u8);
+        n >>= 8;
+    }
+    format!("{} {}", !crc, data.len())
+}
+
+/// The helper as it is written on the server (each line, newline-terminated).
+fn helper_file() -> String {
+    HELPER.lines().flat_map(|l| [l, "\n"]).collect()
+}
+
 /// Remote command running `helper.sh ARGS`. Without `bootstrap` it runs the cached
 /// helper directly, exiting 127 if it's gone (not `sh FILE`'s own code for a missing
-/// file: bash says 127, dash 2). With `bootstrap`, a missing helper is first
-/// received on stdin: the command prints `TSSH-UPLOAD <nonce>` and reads lines up
-/// to `TSSH-EOF` (see [`upload_payload`]). Every login shell (sh, bash, zsh, fish,
-/// csh) must parse these: no `!`, no `$(...)`, single quotes only.
+/// file: bash says 127, dash 2). With `bootstrap`, a missing helper, or one whose
+/// `cksum` is wrong, is first received on stdin: the command prints `TSSH-UPLOAD
+/// <nonce>` and reads lines up to `TSSH-EOF` (see [`upload_payload`]), and checks the
+/// `cksum` of what it got before caching it. Every login shell (sh, bash, zsh,
+/// fish, csh) must parse these: no `!` before a word, no `$(...)`, single quotes only.
 pub fn command(args: &str, nonce: &str, bootstrap: bool) -> String {
     let path = helper_path();
     if !bootstrap {
         return format!("exec sh -c '[ -f \"$0\" ] || exit 127; exec sh \"$0\" \"$@\"' {path} {args}");
     }
     let file = path.trim_start_matches("~/");
+    let sum = posix_cksum(helper_file().as_bytes());
     format!(
-        "exec sh -c 'D=$HOME/.cache/tssh; P=$HOME/{file}; \
-if [ ! -f \"$P\" ]; then mkdir -p \"$D\" && chmod 700 \"$D\" || exit 3; stty -echo 2>/dev/null; \
+        "exec sh -c 'D=$HOME/.cache/tssh; P=$HOME/{file}; C=\"{sum}\"; \
+if [ -f \"$P\" ] && cksum < \"$P\" | grep -qxF \"$C\"; then :; else \
+mkdir -p \"$D\" && chmod 700 \"$D\" || exit 3; stty -echo 2>/dev/null; \
 echo TSSH-UPLOAD {nonce}; T=\"$P.$$\"; : > \"$T\" || exit 3; \
 while IFS= read -r l && [ \"$l\" != TSSH-EOF ]; do printf \"%s\\n\" \"$l\" >> \"$T\"; done; \
+cksum < \"$T\" | grep -qxF \"$C\" || {{ rm -f \"$T\"; echo \"tssh: the helper upload to $P arrived damaged\" >&2; exit 3; }}; \
 mv -f \"$T\" \"$P\" || exit 3; fi; exec sh \"$P\" \"$@\"' tssh {args}"
     )
 }
 
 /// What to send after `TSSH-UPLOAD`.
 pub fn upload_payload() -> String {
-    let mut payload = String::with_capacity(HELPER.len() + 16);
-    for line in HELPER.lines() {
-        payload.push_str(line);
-        payload.push('\n');
-    }
-    payload.push_str("TSSH-EOF\n");
-    payload
+    helper_file() + "TSSH-EOF\n"
 }
 
 /// Base ssh options for every connection: never ride a ControlMaster, which may be
 /// dead. ssh uses the first value it sees for an option, so these can't be overridden.
 pub fn base_ssh_opts() -> Vec<String> {
     ["-o", "ControlMaster=no", "-o", "ControlPath=none"].iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_cksum(data: &[u8]) -> String {
+        use std::io::Write;
+        let mut c = std::process::Command::new("cksum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(data).unwrap();
+        String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+    }
+
+    /// Run the bootstrap command under sh with a throwaway HOME, `input` on stdin.
+    fn bootstrap(input: &str) -> (i32, String, bool) {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!("tssh-test-{}", rand_hex(6)));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut c = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command("unknown-command", "00", true))
+            .env("HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        let cached = home.join(helper_path().trim_start_matches("~/")).exists();
+        std::fs::remove_dir_all(&home).unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned(), cached)
+    }
+
+    #[test]
+    fn upload_is_checked() {
+        // Damaged in transit: refused, nothing cached.
+        let damaged = upload_payload().replacen("set -u", "set -x", 1);
+        let (code, err, cached) = bootstrap(&damaged);
+        assert_eq!(code, 3);
+        assert!(err.contains("arrived damaged"), "{err}");
+        assert!(!cached);
+        // Intact: cached (then the helper rejects the bogus command).
+        let (_, err, cached) = bootstrap(&upload_payload());
+        assert!(cached, "{err}");
+    }
+
+    #[test]
+    fn cksum_matches_the_system() {
+        assert_eq!(posix_cksum(b""), "4294967295 0");
+        for data in [&b"a"[..], b"hello world\n", &[0u8; 300], helper_file().as_bytes()] {
+            assert_eq!(posix_cksum(data), system_cksum(data));
+        }
+    }
 }

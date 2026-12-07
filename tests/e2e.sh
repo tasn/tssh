@@ -148,7 +148,10 @@ check "list: named session with -s command" "grep -q '^tssh-main .* tssh -s main
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
+hp=$(ls "$C"/helper-*.sh)
+head -c 500 "$hp" >"$hp.cut" && mv "$hp.cut" "$hp" # a damaged copy (cut short)
 "$TSSH" -A -p 22 --list host >"$W/list2.out" 2>&1
+check "damaged cached helper replaced on first connect" "cmp -s $hp $ROOT/src/helper.sh"
 check "list: rejoin keeps ssh options" "grep -q 'tssh -s ${d1_s#tssh-} -A -p 22 host\$' $W/list2.out"
 sed -i '/welcome to the server/d' "$HOME/.profile"
 
