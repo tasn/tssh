@@ -214,7 +214,10 @@ cmd_login_prepare() {
   agent_take
   echo "$$" >"$DIR/$ID.pid"
   unlock
-  stty echo 2>/dev/null
+  # Raw before announcing the attach: the client then sends what was typed during
+  # the reconnect, which must wait for the multiplexer as keys (a Ctrl-C in cooked
+  # mode would interrupt this script instead).
+  stty raw -echo opost 2>/dev/null # keys raw, output still \n -> \r\n
   echo "TSSH-ATTACH $NONCE"
   "${B}_attach"
 }
