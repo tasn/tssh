@@ -1,6 +1,7 @@
 mod app;
 mod args;
 mod completions;
+mod config;
 mod list;
 mod pty;
 mod remote;
@@ -46,6 +47,19 @@ fn main() {
         }
         args::Parsed::Run(a) => a,
     };
+    let mut args = args;
+    match config::load() {
+        Ok(cfg) => {
+            if !args.backend_set
+                && let Some(b) = cfg.backend(&args.host) {
+                    args.backend = b;
+                }
+        }
+        Err(e) => {
+            eprintln!("tssh: {e}");
+            std::process::exit(2);
+        }
+    }
     if args.list {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
         std::process::exit(rt.block_on(list::run(&args)));

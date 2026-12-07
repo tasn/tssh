@@ -166,8 +166,8 @@ start d3 --resume "${d1_s#tssh-}" host
 check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 for d in d2 d3; do O send-keys -t $d C-b d; done
 
-# 5c. --list shows only sessions used through tssh, with the command to rejoin
-# each. Works with no cached helper (uploaded over stdin) and with a chatty profile.
+# 5c. --list shows only the sessions tssh created (tssh-<ID>), with the command
+# to rejoin each; -s sessions and other tmux sessions are not listed. Works with no cached helper (uploaded over stdin) and with a chatty profile.
 I new-session -d -s not-tssh
 rm -f "$C"/helper-*.sh
 echo 'echo "welcome to the server"' >>"$HOME/.profile"
@@ -176,7 +176,7 @@ list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
 check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *WINDOWS  *ATTACHED  *ACTIVE  *REJOIN'"
 check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
-check "list: named session with -s command" "grep -q '^main .* tssh -s main host\$' $W/list.out"
+check "list: -s sessions not listed" "! grep -q '^main ' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
@@ -211,6 +211,25 @@ check "unreachable at startup exits 255" "wait_for 'screen_of e1 | grep -q \"EXI
 rm -f "$W/fail"
 start e2 -b zellij host
 check "missing backend exits 3 with message" "wait_for 'screen_of e2 | grep -q \"EXITED 3\"' 4 && screen_of e2 | grep -q 'zellij is not installed'"
+
+# 8b. Config file: backend from the top level, a [host.X] section, -b beats both.
+# (screen and zellij aren't installed here, so their errors show which was chosen.)
+cat >"$W/config.toml" <<'TOML'
+backend = "zellij"
+[host.tmuxhost]
+backend = "tmux"
+TOML
+start_env c1 "TSSH_CONFIG=$W/config.toml" host
+check "config: top-level backend" "wait_for 'screen_of c1 | grep -q \"zellij is not installed\"' 4"
+start_env c2 "TSSH_CONFIG=$W/config.toml" -b screen host
+check "config: -b overrides it" "wait_for 'screen_of c2 | grep -q \"screen is not installed\"' 4"
+start_env c3 "TSSH_CONFIG=$W/config.toml" me@tmuxhost -s cfg
+check "config: [host] section (matched after user@)" "wait_for 'I ls 2>/dev/null | grep -q \"^cfg: .*(attached)\"' 5"
+O send-keys -t c3 C-b d
+echo 'backnd = "tmux"' >"$W/bad.toml"
+TSSH_CONFIG="$W/bad.toml" "$TSSH" host >/dev/null 2>"$W/bad.err"
+bad_rc=$?
+check "config: unknown key is an error" "[ $bad_rc -eq 2 ] && grep -q 'bad.toml' $W/bad.err"
 
 # 9. Shell exit ends tssh cleanly.
 start x host -s solo

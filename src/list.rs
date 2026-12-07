@@ -31,13 +31,11 @@ fn ago(now: u64, t: Option<u64>) -> String {
     }
 }
 
-/// The command that rejoins `s`, with the same ssh options and backend as this call.
+/// The command that rejoins `s` (a `tssh-<ID>` session), with the same ssh options
+/// and backend as this call.
 fn join_command(args: &Args, s: &Session) -> String {
-    let mut v = vec!["tssh".to_string()];
-    match s.name.strip_prefix("tssh-").filter(|id| crate::args::valid_id(id)) {
-        Some(id) => v.extend(["--resume".into(), id.to_string()]),
-        None => v.extend(["-s".into(), s.name.clone()]),
-    }
+    let id = s.name.strip_prefix("tssh-").unwrap_or(&s.name);
+    let mut v = vec!["tssh".to_string(), "--resume".into(), id.to_string()];
     if args.backend != Backend::Tmux {
         v.extend(["-b".into(), args.backend.name().into()]);
     }
@@ -178,11 +176,11 @@ mod tests {
             host: "box".into(),
             session: None,
             backend: Backend::Tmux,
+            backend_set: false,
             resume: None,
             list: true,
         };
         let s = |n: &str| Session { name: n.into(), windows: "1".into(), attached: None, activity: None };
         assert_eq!(join_command(&args, &s("tssh-0123456789abcdef")), "tssh --resume 0123456789abcdef -A -o 'User=a b' box");
-        assert_eq!(join_command(&args, &s("work")), "tssh -s work -A -o 'User=a b' box");
     }
 }

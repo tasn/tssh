@@ -31,7 +31,8 @@ sent over the ssh connection on first use. Reconnects run it directly.
 ## Sessions
 
     tssh host            new session per invocation, named tssh-<id>
-    tssh -s work host    attach to (or create) session "work"
+    tssh -s work host    attach to (or create) session "work"; any session
+                         on the server, tssh doesn't own or list it
     tssh --resume <id> host
                          reattach to an earlier invocation's session
 
@@ -41,15 +42,22 @@ server, as with plain tmux. To see what's there before connecting:
     $ tssh --list host
     SESSION                WINDOWS  ATTACHED  ACTIVE  REJOIN
     tssh-0e28e1ccdae8673a  3        no        2h ago  tssh --resume 0e28e1ccdae8673a host
-    work                   1        yes       now     tssh -s work host
+    tssh-77c1a0e4b2d95f10  1        yes       now     tssh --resume 77c1a0e4b2d95f10 host
 
-Only sessions used through tssh are listed. To join one back, run its
-REJOIN command:
+Only sessions tssh created are listed. To join one back, run its REJOIN
+command:
 
     tssh --resume 0e28e1ccdae8673a host
 
 `ATTACHED yes` can be a dead laptop that the server hasn't noticed yet.
-Rejoining a `tssh-<id>` session with `--resume` disconnects it.
+Rejoining with `--resume` disconnects it.
+
+To hand an existing session over to tssh, rename it to `tssh-` and 16 hex
+digits on the server:
+
+    tmux rename-session -t work tssh-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+
+It then shows up in `--list`, and `tssh --resume <id> host` rejoins it.
 
 ## Agent forwarding
 
@@ -79,7 +87,7 @@ the other checks still trigger reconnects.
 ## Options
 
     -s, --session NAME     named session [A-Za-z0-9_-]
-    -b, --backend NAME     tmux (default), screen, zellij
+    -b, --backend NAME     tmux (default), screen, zellij; see Config
         --resume ID        reattach as an earlier invocation
         --list             list tssh sessions on the host
         --completions SH   print completion script (zsh, bash)
@@ -87,6 +95,19 @@ the other checks still trigger reconnects.
 Everything else goes to ssh. Because tssh takes `-s` and `-b`, ssh's own
 `-s` and `-b` are not available (use `-o BindAddress=...` for `-b`).
 `-L -R -D -W -N -f -O -M` are rejected.
+
+## Config
+
+`~/.config/tssh/config.toml` (or `$XDG_CONFIG_HOME/tssh/config.toml`):
+
+    backend = "zellij"
+
+    [host.office333]
+    backend = "tmux"
+
+`backend` is the default for `-b`. A `[host.NAME]` section matches the
+host as you type it, or the part after `user@`. `-b` beats the host
+section, which beats the top level. Unknown keys are an error.
 
 ## Limits
 

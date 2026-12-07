@@ -118,12 +118,10 @@ agent_handoff() {
 # ---- backends ---------------------------------------------------------------
 
 # SESSION is either a shared, named session (tssh -s NAME) or the invocation's
-# own tssh-<ID>; either way all clients attach to the session itself. Sessions
-# used through tssh are tagged @tssh=1, which is what "tssh --list" shows.
+# own tssh-<ID>; either way all clients attach to the session itself.
 tmux_ensure() {
   tmux has-session -t "=$S" 2>/dev/null ||
     tmux new-session -d -s "$S" || die "cannot create tmux session $S"
-  tmux set-option -t "$S:" @tssh 1 >/dev/null 2>&1
 }
 tmux_attach() { exec tmux attach-session -t "=$S"; }
 
@@ -219,7 +217,7 @@ cmd_release() {
   unlock
 }
 
-# Sessions tssh knows about, between markers (rc files may print to stdout).
+# The sessions tssh created (tssh-<16 hex ID>; not -s sessions), between markers (rc files may print to stdout).
 # Runs in the login shell like prepare, so PATH finds the multiplexer.
 cmd_list() {
   [ $# -eq 2 ] || die "usage: list BACKEND NONCE"
@@ -235,18 +233,21 @@ cmd_login_list() {
   echo "TSSH-LIST $NONCE $(date +%s)"
   case $B in
   tmux)
-    # Space-separated (tmux turns tabs into "_"); tagged names are [A-Za-z0-9_-].
-    tmux list-sessions -F '#{@tssh} #{session_windows} #{session_attached} #{session_activity} #{session_name}' 2>/dev/null |
-      while read -r t w a act name; do
-        [ "$t" = 1 ] && echo "$name$tab$w$tab$a$tab$act"
+    # Space-separated (tmux turns tabs into "_"), name last.
+    h='[0-9a-f]'
+    h4=$h$h$h$h
+    tmux list-sessions -F '#{session_windows} #{session_attached} #{session_activity} #{session_name}' 2>/dev/null |
+      while read -r w a act name; do
+        # shellcheck disable=SC2254
+        case $name in tssh-$h4$h4$h4$h4) echo "$name$tab$w$tab$a$tab$act" ;; esac
       done
     ;;
   screen)
-    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-/ {
+    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-[0-9a-f]+$/ {
       n = $1; sub(/^[0-9]+\./, "", n); print n t "-" t (/\(Attached\)/ ? 1 : 0) t "-" }'
     ;;
   zellij)
-    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-/ { print $1 t "-" t "-" t "-" }'
+    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-[0-9a-f]+$/ { print $1 t "-" t "-" t "-" }'
     ;;
   esac
   echo "TSSH-LIST-END $NONCE"

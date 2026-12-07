@@ -5,7 +5,8 @@
 
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Backend {
     Tmux,
     Screen,
@@ -29,6 +30,8 @@ pub struct Args {
     /// Named session to share; None: a new session per invocation (`tssh-<ID>`).
     pub session: Option<String>,
     pub backend: Backend,
+    /// Given with -b/--backend (otherwise the config file may choose).
+    pub backend_set: bool,
     pub resume: Option<String>,
     /// `--list`: print the server's tssh sessions instead of connecting.
     pub list: bool,
@@ -65,7 +68,8 @@ instantly after network changes, drops and sleep.
 
   -s, --session NAME   attach to (or create) a named, shared session [A-Za-z0-9_-]
                        default: a new session per invocation, tssh-<ID>
-  -b, --backend NAME   tmux (default), screen or zellij
+  -b, --backend NAME   tmux (default), screen or zellij; default settable in
+                       ~/.config/tssh/config.toml (top level or [host.NAME])
       --resume ID      reconnect as an earlier invocation (its tssh-<ID> session)
       --list           list the server's tssh sessions and how to rejoin them
   -h, --help           show this help
@@ -106,7 +110,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     let mut ssh_opts = Vec::new();
     let mut host: Option<String> = None;
     let mut session: Option<String> = None;
-    let mut backend = Backend::Tmux;
+    let mut backend: Option<Backend> = None;
     let mut resume = None;
     let mut list = false;
 
@@ -152,7 +156,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                     };
                     match name {
                         "session" => session = Some(v),
-                        "backend" => backend = parse_backend(&v)?,
+                        "backend" => backend = Some(parse_backend(&v)?),
                         _ => resume = Some(v),
                     }
                 }
@@ -180,7 +184,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                     let v = if !rest.is_empty() { rest } else { need(&mut it, &format!("-{c}"))? };
                     match c {
                         's' => session = Some(v),
-                        'b' => backend = parse_backend(&v)?,
+                        'b' => backend = Some(parse_backend(&v)?),
                         _ => {
                             ssh_opts.push(format!("-{c}"));
                             ssh_opts.push(v);
@@ -218,7 +222,15 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     if list && (session.is_some() || resume.is_some()) {
         return Err(ArgError("--list can't be combined with --session or --resume".into()));
     }
-    Ok(Parsed::Run(Args { ssh_opts, host, session, backend, resume, list }))
+    Ok(Parsed::Run(Args {
+        ssh_opts,
+        host,
+        session,
+        backend: backend.unwrap_or(Backend::Tmux),
+        backend_set: backend.is_some(),
+        resume,
+        list,
+    }))
 }
 
 #[cfg(test)]
