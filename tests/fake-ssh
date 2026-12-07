@@ -1,0 +1,41 @@
+#!/bin/sh
+# Test stand-in for ssh: runs the "remote" command locally with sh as login shell.
+# Honours -A by starting a throwaway unix socket as a fake forwarded agent.
+# FAKE_SSH_FAIL=1 (env) makes it exit 255 like an unreachable host.
+log=${FAKE_SSH_LOG:-/dev/null}
+echo "fake-ssh $*" >>"$log"
+[ -n "${FAKE_SSH_FAIL_FILE:-}" ] && [ -f "$FAKE_SSH_FAIL_FILE" ] && { echo "ssh: connect to host x: Network is unreachable" >&2; exit 255; }
+# FAKE_SSH_DENY_BATCH_FILE: if it exists, BatchMode connections fail auth and
+# interactive ones ask for a password (any non-empty answer works).
+case " $* " in *" BatchMode=yes "*) batch=1 ;; *) batch=0 ;; esac
+if [ -n "${FAKE_SSH_DENY_BATCH_FILE:-}" ] && [ -f "$FAKE_SSH_DENY_BATCH_FILE" ]; then
+  if [ "$batch" = 1 ]; then echo "user@x: Permission denied (publickey,password)." >&2; exit 255; fi
+  printf "user@x's password: " >/dev/tty; stty -echo </dev/tty; IFS= read -r pw </dev/tty; stty echo </dev/tty; echo >/dev/tty
+  [ -n "$pw" ] || { echo "Permission denied" >&2; exit 255; }
+fi
+agent=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -A) agent=1; shift ;;
+    -o|-p|-i|-J|-l|-F) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host=$1; shift
+cmd=$1
+unset TMUX TMUX_PANE
+if [ "$agent" = 1 ]; then
+  sock=${FAKE_AGENT_DIR:-/tmp}/agent.$$
+  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(1e6)' "$sock" &
+  apid=$!
+  i=0; while [ ! -S "$sock" ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done
+  SSH_AUTH_SOCK=$sock; export SSH_AUTH_SOCK
+  trap 'kill $apid 2>/dev/null; rm -f "$sock"' EXIT
+  trap 'exit 255' HUP TERM
+  cd "$HOME" && SHELL=/bin/sh script -qefc "$cmd" /dev/null
+  rc=$?
+  exit $rc
+fi
+# Relay through a second pty (like sshd), so freezing this process group cuts the link.
+cd "$HOME" && SHELL=/bin/sh exec script -qefc "$cmd" /dev/null

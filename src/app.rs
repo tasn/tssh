@@ -1,0 +1,843 @@
+//! The connection state machine: ACTIVE / CANDIDATE / DISCONNECTED with
+//! make-before-break switching. Everything runs on one task fed by one channel.
+
+use crate::args::Args;
+use crate::pty::{self, PtyChild, PtyEvent};
+use crate::term;
+use crate::watch::WakeDetector;
+use std::time::{Duration, Instant};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::mpsc;
+
+const HELPER: &str = include_str!("helper.sh");
+const UNANSWERED_BASE: Duration = Duration::from_millis(1500);
+const UNANSWERED_MAX: Duration = Duration::from_secs(10);
+const MAX_ATTEMPTS_WHILE_ALIVE: u32 = 6;
+/// Exit code of `sh FILE` when FILE is missing.
+const EXIT_NOT_FOUND: i32 = 127;
+
+enum Ev {
+    Stdin(Vec<u8>),
+    StdinClosed,
+    Pty(u64, PtyEvent),
+    NetChange,
+    Winch,
+    Cont,
+    Tstp,
+    Usr1,
+    Quit(i32),
+    Tick,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Phase {
+    /// Waiting for TSSH-READY (and serving TSSH-UPLOAD in bootstrap mode).
+    Preparing,
+    /// Sent "go"; discarding output until TSSH-ATTACH.
+    Attaching,
+    /// Proxying the multiplexer.
+    Attached,
+}
+
+struct Conn {
+    id: u64,
+    pty: PtyChild,
+    phase: Phase,
+    buf: Vec<u8>,
+    nonce: String,
+    /// Shown to the user and fed from stdin while preparing (password/2FA prompts).
+    foreground: bool,
+    /// Bytes of `buf` already shown (foreground only).
+    shown: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Reason {
+    Startup,
+    Dead,
+    Net,
+    Wake,
+    Unanswered,
+    Cont,
+    Manual,
+}
+
+struct Suspicion {
+    reason: Reason,
+    /// active_rx at the time of the trigger: any increase means the active recovered.
+    rx_mark: u64,
+    attempts: u32,
+    next_attempt: Option<Instant>,
+}
+
+pub struct App {
+    args: Args,
+    ssh: String,
+    conn_id: String,
+    helper_path: String,
+    tx: mpsc::UnboundedSender<Ev>,
+    pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>,
+    next_id: u64,
+
+    active: Option<Conn>,
+    candidate: Option<Conn>,
+    attached_once: bool,
+    /// The helper is known to be installed (checked on the first join only).
+    helper_ok: bool,
+
+    active_rx: u64,
+    pending_tx_since: Option<Instant>,
+    unanswered_after: Duration,
+    unanswered_fired: bool,
+
+    suspicion: Option<Suspicion>,
+    disconnected_since: Option<Instant>,
+    batch_auth_failed: bool,
+    last_error: String,
+    input_queue: Vec<u8>,
+    ws: libc::winsize,
+    wake: WakeDetector,
+    last_wake_check: Instant,
+    last_status: Option<Instant>,
+}
+
+fn rand_hex(n: usize) -> String {
+    use std::io::Read;
+    let mut b = vec![0u8; n];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let seed = t.as_nanos() as u64 ^ (std::process::id() as u64) << 32;
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = (seed.rotate_left(i as u32 * 8) & 0xff) as u8;
+        }
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// FNV-1a: content address for the cached helper (not a security boundary; the
+/// cache lives in the user's own home directory).
+fn helper_hash() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in HELPER.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Line-ending-tolerant marker search: returns (start, end-after-newline).
+fn find_marker(buf: &[u8], marker: &str) -> Option<(usize, usize)> {
+    let start = find(buf, marker.as_bytes())?;
+    let after = start + marker.len();
+    let nl = buf[after..].iter().position(|&c| c == b'\n')?;
+    Some((start, after + nl + 1))
+}
+
+fn is_auth_failure(buf: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(buf);
+    s.contains("Permission denied") || s.contains("Host key verification failed") || s.contains("Too many authentication failures")
+}
+
+fn last_line(buf: &[u8]) -> String {
+    let s = String::from_utf8_lossy(buf);
+    s.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
+/// Input likely to produce an echo. A lone control byte (e.g. the tmux prefix
+/// C-b, or Esc) often produces no output, so it doesn't arm the unanswered-input timer.
+fn expects_echo(b: &[u8]) -> bool {
+    if b.len() > 1 && b[0] == 0x1b {
+        return true; // escape sequence (arrows, etc.)
+    }
+    b.iter().any(|&c| (0x20..0x7f).contains(&c) || c == b'\r' || c == 0x7f || c >= 0x80)
+}
+
+impl App {
+    fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
+        let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(8));
+        App {
+            ssh: std::env::var("TSSH_SSH").unwrap_or_else(|_| "ssh".into()),
+            helper_path: format!("~/.cache/tssh/helper-{}.sh", helper_hash()),
+            args,
+            conn_id,
+            tx,
+            pty_tx,
+            next_id: 1,
+            active: None,
+            candidate: None,
+            attached_once: false,
+            helper_ok: false,
+            active_rx: 0,
+            pending_tx_since: None,
+            unanswered_after: UNANSWERED_BASE,
+            unanswered_fired: false,
+            suspicion: None,
+            disconnected_since: None,
+            batch_auth_failed: false,
+            last_error: String::new(),
+            input_queue: Vec::new(),
+            ws: term::winsize(),
+            wake: WakeDetector::new(),
+            last_wake_check: Instant::now(),
+            last_status: None,
+        }
+    }
+
+    // ---- ssh command lines --------------------------------------------------
+
+    fn prepare_args(&self, nonce: &str) -> String {
+        let fresh = if self.attached_once { 0 } else { 1 };
+        format!(
+            "prepare {} {} {} {} {}",
+            self.conn_id,
+            self.args.backend.name(),
+            self.args.session,
+            nonce,
+            fresh
+        )
+    }
+
+    /// Remote command. Rejoins run the cached helper directly (no checks). The first
+    /// join (or a rejoin that found the cache gone) runs a small bootstrap that uploads
+    /// the helper in-band over the pty if it's missing. Every shell (sh, bash, zsh,
+    /// fish, csh) must parse these: no `!`, no `$(...)`, single quotes only.
+    fn remote_command(&self, nonce: &str, bootstrap: bool) -> String {
+        let args = self.prepare_args(nonce);
+        if !bootstrap {
+            return format!("exec sh {} {}", self.helper_path, args);
+        }
+        let file = self.helper_path.trim_start_matches("~/");
+        format!(
+            "exec sh -c 'D=$HOME/.cache/tssh; P=$HOME/{file}; \
+if [ ! -f \"$P\" ]; then mkdir -p \"$D\" && chmod 700 \"$D\" || exit 3; stty -echo; \
+echo TSSH-UPLOAD \"$5\"; T=\"$P.$$\"; : > \"$T\" || exit 3; \
+while IFS= read -r l && [ \"$l\" != TSSH-EOF ]; do printf \"%s\\n\" \"$l\" >> \"$T\"; done; \
+mv -f \"$T\" \"$P\" || exit 3; fi; exec sh \"$P\" \"$@\"' tssh {args}"
+        )
+    }
+
+    fn ssh_argv(&self, background: bool, remote: String) -> Vec<String> {
+        let mut v: Vec<String> = vec!["-tt".into()];
+        let mut o = |s: &str| {
+            v.push("-o".into());
+            v.push(s.into());
+        };
+        // Never multiplex over a ControlMaster: a candidate must be a fresh connection.
+        o("ControlMaster=no");
+        o("ControlPath=none");
+        if background {
+            o("BatchMode=yes"); // first value wins in ssh: this beats the user's options
+        }
+        v.extend(self.args.ssh_opts.iter().cloned());
+        let mut o = |s: &str| {
+            v.push("-o".into());
+            v.push(s.into());
+        };
+        // After the user's options, so theirs win.
+        o("ServerAliveInterval=2");
+        o("ServerAliveCountMax=3");
+        if background {
+            o("ConnectTimeout=5");
+        }
+        v.push(self.args.host.clone());
+        v.push(remote);
+        v
+    }
+
+    fn spawn_conn(&mut self, foreground: bool) -> Result<Conn, String> {
+        let nonce = rand_hex(8);
+        let bootstrap = !self.helper_ok;
+        let argv = self.ssh_argv(!foreground, self.remote_command(&nonce, bootstrap));
+        let id = self.next_id;
+        self.next_id += 1;
+        crate::log(&format!("spawn conn {id} fg={foreground} bootstrap={bootstrap}"));
+        let pty = pty::spawn(&self.ssh, &argv, &self.ws, id, self.pty_tx.clone())
+            .map_err(|e| format!("cannot run {}: {e}", self.ssh))?;
+        Ok(Conn { id, pty, phase: Phase::Preparing, buf: Vec::new(), nonce, foreground, shown: 0 })
+    }
+
+    // ---- suspicion / candidates --------------------------------------------
+
+    fn suspect(&mut self, reason: Reason) {
+        crate::log(&format!("suspect {reason:?}"));
+        if self.candidate.is_some() {
+            return;
+        }
+        match &mut self.suspicion {
+            Some(s) => {
+                // Already retrying; a new trigger means "try again now".
+                s.next_attempt = Some(Instant::now());
+                s.reason = reason;
+            }
+            None => {
+                self.suspicion = Some(Suspicion {
+                    reason,
+                    rx_mark: self.active_rx,
+                    attempts: 0,
+                    next_attempt: Some(Instant::now()),
+                })
+            }
+        }
+        self.maybe_attempt();
+    }
+
+    fn maybe_attempt(&mut self) {
+        if self.candidate.is_some() {
+            return;
+        }
+        let Some(s) = &self.suspicion else { return };
+        match s.next_attempt {
+            Some(t) if t <= Instant::now() => {}
+            _ => return,
+        }
+        let foreground = if self.batch_auth_failed {
+            if self.active.is_some() {
+                // Can't prompt while the active connection owns the screen; wait for it to die.
+                crate::log("batch auth failed; not racing while active is alive");
+                self.suspicion = None;
+                return;
+            }
+            self.batch_auth_failed = false;
+            self.clear_status();
+            term::write_out(b"\r\n");
+            true
+        } else {
+            false
+        };
+        match self.spawn_conn(foreground) {
+            Ok(c) => {
+                self.suspicion.as_mut().unwrap().next_attempt = None;
+                self.candidate = Some(c);
+            }
+            Err(e) => {
+                self.last_error = e;
+                self.schedule_retry();
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self) {
+        let alive = self.active.is_some();
+        let Some(s) = &mut self.suspicion else { return };
+        s.attempts += 1;
+        if alive && s.attempts >= MAX_ATTEMPTS_WHILE_ALIVE {
+            crate::log("giving up on candidate; active still alive");
+            self.suspicion = None;
+            return;
+        }
+        let backoff = match s.attempts {
+            0 | 1 => 250,
+            2 => 500,
+            3 => 1000,
+            _ => 2000,
+        };
+        s.next_attempt = Some(Instant::now() + Duration::from_millis(backoff));
+    }
+
+    fn on_ready(&mut self) {
+        let mut cand = self.candidate.take().unwrap();
+        let recovered = match (&self.active, &self.suspicion) {
+            (Some(a), Some(s)) => a.phase == Phase::Attached && self.active_rx > s.rx_mark,
+            _ => false,
+        };
+        let reason = self.suspicion.as_ref().map(|s| s.reason);
+        self.suspicion = None;
+        if recovered {
+            crate::log("active recovered; aborting candidate");
+            cand.pty.write(format!("abort {}\n", cand.nonce).as_bytes());
+            // Dropping kills it; the helper treats EOF/HUP as abort too.
+            return;
+        }
+        crate::log(&format!("switching to conn {} ({reason:?})", cand.id));
+        if matches!(reason, Some(Reason::Unanswered)) {
+            // If the new connection also stays silent, the remote just doesn't echo
+            // (password prompt...): back off rather than flap.
+            self.unanswered_after = (self.unanswered_after * 2).min(UNANSWERED_MAX);
+        }
+        cand.pty.write(format!("go {}\n", cand.nonce).as_bytes());
+        cand.phase = Phase::Attaching;
+        cand.buf.clear();
+        if let Some(mut old) = self.active.take() {
+            old.pty.kill();
+        }
+        self.pending_tx_since = None;
+        self.unanswered_fired = false;
+        self.active = Some(cand);
+    }
+
+    // ---- events ----------------------------------------------------------------
+
+    async fn on_pty(&mut self, id: u64, ev: PtyEvent) {
+        match ev {
+            PtyEvent::Output(data) => self.on_output(id, data),
+            PtyEvent::Exit(code) => self.on_exit(id, code).await,
+        }
+    }
+
+    fn on_output(&mut self, id: u64, data: Vec<u8>) {
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            let a = self.active.as_mut().unwrap();
+            match a.phase {
+                Phase::Attached => {
+                    term::write_out(&data);
+                    self.active_rx += 1;
+                    if self.pending_tx_since.take().is_some() && !self.unanswered_fired {
+                        self.unanswered_after = UNANSWERED_BASE; // echo seen in time
+                    }
+                }
+                Phase::Attaching => {
+                    a.buf.extend_from_slice(&data);
+                    let marker = format!("TSSH-ATTACH {}", a.nonce);
+                    if let Some((_, end)) = find_marker(&a.buf, &marker) {
+                        let rest = a.buf.split_off(end);
+                        a.buf.clear();
+                        a.phase = Phase::Attached;
+                        if self.attached_once {
+                            term::write_out(term::RESET_MODES.as_bytes());
+                        }
+                        self.attached_once = true;
+                        self.helper_ok = true;
+                        self.disconnected_since = None;
+                        self.last_status = None;
+                        self.active_rx += 1;
+                        term::write_out(&rest);
+                        let q = std::mem::take(&mut self.input_queue);
+                        if !q.is_empty() {
+                            self.active.as_ref().unwrap().pty.write(&q);
+                        }
+                        crate::log("attached");
+                    }
+                }
+                Phase::Preparing => unreachable!("active is never preparing"),
+            }
+            return;
+        }
+        if self.candidate.as_ref().is_some_and(|c| c.id == id) {
+            let c = self.candidate.as_mut().unwrap();
+            c.buf.extend_from_slice(&data);
+            // In-band helper upload (bootstrap only, when the cache is missing).
+            let upload = format!("TSSH-UPLOAD {}", c.nonce);
+            if let Some((start, end)) = find_marker(&c.buf, &upload) {
+                crate::log("uploading helper");
+                let mut payload = String::with_capacity(HELPER.len() + 16);
+                for line in HELPER.lines() {
+                    payload.push_str(line);
+                    payload.push('\n');
+                }
+                payload.push_str("TSSH-EOF\n");
+                c.pty.write(payload.as_bytes());
+                c.buf.drain(start..end);
+                c.shown = c.shown.min(start);
+            }
+            let ready = format!("TSSH-READY {}", c.nonce);
+            let found = find_marker(&c.buf, &ready);
+            if c.foreground {
+                // Show everything except our markers (and a possible marker prefix at the end).
+                let limit = match found {
+                    Some((start, _)) => start,
+                    None => {
+                        let keep = "TSSH-UPLOAD ".len() + c.nonce.len() + 2;
+                        let mut l = c.buf.len().saturating_sub(keep);
+                        // Don't hold back text that can't be the start of a marker.
+                        if let Some(p) = find(&c.buf[l..], b"TSSH-") {
+                            l += p;
+                        } else {
+                            l = c.buf.len();
+                        }
+                        l
+                    }
+                };
+                if limit > c.shown {
+                    term::write_out(&c.buf[c.shown..limit]);
+                    c.shown = limit;
+                }
+            } else if c.buf.len() > 1 << 20 {
+                let cut = c.buf.len() - (1 << 16);
+                c.buf.drain(..cut);
+            }
+            if found.is_some() {
+                self.on_ready();
+            }
+        }
+    }
+
+    async fn on_exit(&mut self, id: u64, code: i32) {
+        crate::log(&format!("conn {id} exited with {code}"));
+        if self.candidate.as_ref().is_some_and(|c| c.id == id) {
+            let c = self.candidate.take().unwrap();
+            self.on_candidate_failed(c, code).await;
+            return;
+        }
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            let a = self.active.take().unwrap();
+            if a.phase == Phase::Attaching && code != 255 {
+                if code == EXIT_NOT_FOUND && !self.helper_ok {
+                    self.fatal(code, &a.buf).await;
+                }
+                if code == EXIT_NOT_FOUND {
+                    // Helper cache vanished between READY and attach: bootstrap again.
+                    self.helper_ok = false;
+                    self.enter_disconnected();
+                    self.suspect(Reason::Dead);
+                    return;
+                }
+                self.fatal(code, &a.buf).await;
+            }
+            if code == 255 || a.phase == Phase::Attaching {
+                // Connection lost (or killed).
+                self.enter_disconnected();
+                self.suspect(Reason::Dead);
+                return;
+            }
+            // Intentional detach or the session ended.
+            self.shutdown(code, true, None).await;
+        }
+        // Otherwise: a retired or aborted connection. Ignore.
+    }
+
+    async fn on_candidate_failed(&mut self, c: Conn, code: i32) {
+        let initial = !self.attached_once && c.foreground;
+        if initial {
+            // First connection: behave like ssh. Its output was already shown.
+            let rest = if c.shown < c.buf.len() { c.buf[c.shown..].to_vec() } else { Vec::new() };
+            term::write_out(&rest);
+            self.shutdown(code, false, None).await;
+        }
+        if code == EXIT_NOT_FOUND && self.helper_ok {
+            crate::log("helper cache missing; will bootstrap");
+            self.helper_ok = false;
+            if let Some(s) = &mut self.suspicion {
+                s.next_attempt = Some(Instant::now());
+            }
+            self.maybe_attempt();
+            return;
+        }
+        if code != 255 {
+            // The helper itself failed (multiplexer missing, bad session...).
+            if self.active.is_none() {
+                self.fatal(code, &c.buf).await;
+            }
+            crate::log(&format!("candidate helper error: {}", last_line(&c.buf)));
+            self.suspicion = None;
+            return;
+        }
+        self.last_error = last_line(&c.buf);
+        if is_auth_failure(&c.buf) {
+            if c.foreground {
+                self.shutdown(255, false, Some("authentication failed".into())).await;
+            }
+            self.batch_auth_failed = true;
+            if let Some(s) = &mut self.suspicion {
+                s.next_attempt = Some(Instant::now());
+            }
+            self.maybe_attempt();
+            return;
+        }
+        self.schedule_retry();
+        self.maybe_attempt();
+    }
+
+    fn on_stdin(&mut self, data: Vec<u8>) {
+        if let Some(c) = &self.candidate
+            && c.foreground && c.phase == Phase::Preparing {
+                c.pty.write(&data);
+                return;
+            }
+        match &self.active {
+            Some(a) if a.phase == Phase::Attached => {
+                a.pty.write(&data);
+                if self.pending_tx_since.is_none() && expects_echo(&data) {
+                    self.pending_tx_since = Some(Instant::now());
+                }
+            }
+            Some(_) => self.input_queue.extend_from_slice(&data),
+            None => {
+                if data.contains(&0x03) && self.attached_once {
+                    let id = self.conn_id.clone();
+                    let host = self.args.host.clone();
+                    self.last_error = format!("gave up; resume with: tssh --resume {id} {host}");
+                    let _ = self.tx.send(Ev::Quit(-1));
+                }
+            }
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_wake_check) >= Duration::from_millis(500) {
+            self.last_wake_check = now;
+            if self.wake.check() {
+                self.suspect(Reason::Wake);
+            }
+        }
+        if let (Some(since), Some(a)) = (self.pending_tx_since, &self.active)
+            && a.phase == Phase::Attached && !self.unanswered_fired && now.duration_since(since) >= self.unanswered_after {
+                self.unanswered_fired = true;
+                self.pending_tx_since = None;
+                self.suspect(Reason::Unanswered);
+            }
+        self.maybe_attempt();
+        if self.disconnected_since.is_some()
+            && !self.candidate.as_ref().is_some_and(|c| c.foreground)
+            && self.last_status.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            self.draw_status();
+        }
+    }
+
+    // ---- disconnected UI ----------------------------------------------------
+
+    fn enter_disconnected(&mut self) {
+        if self.disconnected_since.is_none() {
+            self.disconnected_since = Some(Instant::now());
+            self.input_queue.clear();
+            term::write_out(term::RESET_MODES.as_bytes());
+            self.draw_status();
+        }
+    }
+
+    fn draw_status(&mut self) {
+        let Some(since) = self.disconnected_since else { return };
+        self.last_status = Some(Instant::now());
+        let secs = since.elapsed().as_secs();
+        let mut msg = format!(" [tssh] reconnecting to {}… {secs}s", self.args.host);
+        if !self.last_error.is_empty() {
+            msg.push_str(&format!(" ({})", self.last_error));
+        }
+        msg.push_str("  Ctrl-C to quit ");
+        let cols = self.ws.ws_col.max(1) as usize;
+        let mut line: String = msg.chars().take(cols).collect();
+        let pad = cols.saturating_sub(line.chars().count());
+        line.extend(std::iter::repeat_n(' ', pad));
+        let out = format!("\x1b7\x1b[{};1H\x1b[0;7m{line}\x1b[0m\x1b8", self.ws.ws_row);
+        term::write_out(out.as_bytes());
+    }
+
+    fn clear_status(&mut self) {
+        if self.disconnected_since.is_some() {
+            let out = format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K\x1b8", self.ws.ws_row);
+            term::write_out(out.as_bytes());
+        }
+    }
+
+    // ---- exit ------------------------------------------------------------------
+
+    async fn fatal(&mut self, code: i32, buf: &[u8]) -> ! {
+        let text = String::from_utf8_lossy(buf).replace("\r\n", "\n");
+        let text = text.trim();
+        self.shutdown(code, false, Some(if text.is_empty() { format!("remote helper failed ({code})") } else { text.to_string() }))
+            .await
+    }
+
+    async fn shutdown(&mut self, code: i32, release: bool, msg: Option<String>) -> ! {
+        crate::log(&format!("shutdown code={code} release={release}"));
+        if let Some(mut c) = self.candidate.take() {
+            c.pty.kill();
+        }
+        if let Some(mut a) = self.active.take() {
+            a.pty.kill();
+        }
+        if !release {
+            term::write_out(term::RESET_MODES.as_bytes());
+            if self.attached_once {
+                term::write_out(term::LEAVE_ALT.as_bytes());
+            }
+        }
+        term::restore();
+        if let Some(m) = msg {
+            eprintln!("\r\ntssh: {m}");
+        }
+        if release && self.attached_once {
+            self.release().await;
+        }
+        std::process::exit(code);
+    }
+
+    /// Best effort: drop our grouped tmux session and hand off the agent link.
+    async fn release(&self) {
+        let remote = format!(
+            "sh {} release {} {} {}",
+            self.helper_path,
+            self.conn_id,
+            self.args.backend.name(),
+            self.args.session
+        );
+        let mut argv: Vec<String> = vec![
+            "-T".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+        ];
+        argv.extend(self.args.ssh_opts.iter().filter(|o| *o != "-A").cloned());
+        argv.extend(["-o".into(), "ConnectTimeout=2".into(), self.args.host.clone(), remote]);
+        let child = tokio::process::Command::new(&self.ssh)
+            .args(&argv)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        if let Ok(mut child) = child {
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+}
+
+pub async fn run(args: Args) -> i32 {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+    let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<(u64, PtyEvent)>();
+
+    // stdin reader thread (blocking reads on the tty).
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    if tx.send(Ev::Stdin(buf[..n as usize].to_vec())).is_err() {
+                        break;
+                    }
+                } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                } else {
+                    let _ = tx.send(Ev::StdinClosed);
+                    break;
+                }
+            }
+        });
+    }
+
+    // Signals.
+    for (kind, ev) in [
+        (libc::SIGWINCH, 0),
+        (libc::SIGCONT, 1),
+        (libc::SIGTSTP, 2),
+        (libc::SIGUSR1, 3),
+        (libc::SIGHUP, 4),
+        (libc::SIGTERM, 5),
+        (libc::SIGINT, 6),
+        (libc::SIGQUIT, 7),
+    ] {
+        let tx = tx.clone();
+        let mut s = match signal(SignalKind::from_raw(kind)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        tokio::spawn(async move {
+            while s.recv().await.is_some() {
+                let e = match ev {
+                    0 => Ev::Winch,
+                    1 => Ev::Cont,
+                    2 => Ev::Tstp,
+                    3 => Ev::Usr1,
+                    _ => Ev::Quit(128 + kind),
+                };
+                if tx.send(e).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Ticks.
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                iv.tick().await;
+                if tx.send(Ev::Tick).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Network changes.
+    {
+        let tx = tx.clone();
+        crate::watch::watch_network(move || {
+            let _ = tx.send(Ev::NetChange);
+        });
+    }
+
+    let mut app = App::new(args, tx.clone(), pty_tx);
+
+    if let Err(e) = term::enter_raw() {
+        eprintln!("tssh: cannot set raw mode: {e}");
+        return 1;
+    }
+
+    // First connection: foreground and interactive.
+    match app.spawn_conn(true) {
+        Ok(c) => {
+            app.suspicion = Some(Suspicion { reason: Reason::Startup, rx_mark: 0, attempts: 0, next_attempt: None });
+            app.candidate = Some(c);
+        }
+        Err(e) => app.shutdown(255, false, Some(e)).await,
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            Some((id, pe)) = pty_rx.recv() => Ev::Pty(id, pe),
+            Some(ev) = rx.recv() => ev,
+        };
+        match ev {
+            Ev::Pty(id, pe) => app.on_pty(id, pe).await,
+            Ev::Stdin(d) => app.on_stdin(d),
+            Ev::StdinClosed => app.shutdown(129, true, None).await,
+            Ev::NetChange => {
+                if app.attached_once {
+                    app.suspect(Reason::Net)
+                }
+            }
+            Ev::Winch => {
+                app.ws = term::winsize();
+                for c in [&app.active, &app.candidate].into_iter().flatten() {
+                    c.pty.resize(&app.ws);
+                }
+                if app.disconnected_since.is_some() {
+                    app.draw_status();
+                }
+            }
+            Ev::Tstp => {
+                term::write_out(term::RESET_MODES.as_bytes());
+                term::restore();
+                unsafe { libc::raise(libc::SIGSTOP) };
+            }
+            Ev::Cont => {
+                let _ = term::enter_raw();
+                app.ws = term::winsize();
+                for c in [&app.active, &app.candidate].into_iter().flatten() {
+                    c.pty.resize(&app.ws);
+                }
+                if app.attached_once {
+                    app.suspect(Reason::Cont);
+                }
+            }
+            Ev::Usr1 => {
+                if app.attached_once {
+                    app.suspect(Reason::Manual)
+                }
+            }
+            Ev::Quit(-1) => {
+                let msg = std::mem::take(&mut app.last_error);
+                app.shutdown(255, false, Some(msg)).await
+            }
+            Ev::Quit(code) => app.shutdown(code, true, None).await,
+            Ev::Tick => app.on_tick(),
+        }
+    }
+}
