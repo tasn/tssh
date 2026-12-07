@@ -71,13 +71,6 @@ once.
 
 `ATTACHED yes` can be a dead laptop that the server hasn't noticed yet.
 
-To hand an existing tmux session over to tssh, give it the `tssh-` prefix
-on the server:
-
-    tmux rename-session -t work tssh-work
-
-It then shows up in `--list`, and `tssh -s work host` joins it.
-
 ## Agent forwarding
 
 With `-A`, shells in the session use `~/.cache/tssh/agent-<backend>-<session>`,
@@ -85,10 +78,7 @@ a symlink that tssh points at the live forwarded agent after each reconnect.
 `ssh-add -l` keeps working in old shells.
 
 If several machines are attached to one session, the most recent one's
-agent is used. Panes that existed before tssh managed the session have the
-old path. Fix each once with:
-
-    export SSH_AUTH_SOCK=~/.cache/tssh/agent-tmux-tssh-<name>
+agent is used.
 
 ## Install
 
