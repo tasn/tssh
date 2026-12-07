@@ -3,7 +3,7 @@
 ssh into a tmux session that survives network changes, dropped connections
 and laptop sleep.
 
-    tssh -A myhost
+    tssh myhost
 
 tssh runs your normal `ssh`, so `~/.ssh/config`, ProxyJump, keys, the agent
 and known_hosts work as usual. The server needs `sh` and tmux (or screen, or
