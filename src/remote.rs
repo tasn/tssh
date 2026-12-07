@@ -33,14 +33,15 @@ pub fn helper_path() -> String {
 }
 
 /// Remote command running `helper.sh ARGS`. Without `bootstrap` it runs the cached
-/// helper directly (no checks). With `bootstrap`, a missing helper is first
+/// helper directly, exiting 127 if it's gone (not `sh FILE`'s own code for a missing
+/// file: bash says 127, dash 2). With `bootstrap`, a missing helper is first
 /// received on stdin: the command prints `TSSH-UPLOAD <nonce>` and reads lines up
 /// to `TSSH-EOF` (see [`upload_payload`]). Every login shell (sh, bash, zsh, fish,
 /// csh) must parse these: no `!`, no `$(...)`, single quotes only.
 pub fn command(args: &str, nonce: &str, bootstrap: bool) -> String {
     let path = helper_path();
     if !bootstrap {
-        return format!("exec sh {path} {args}");
+        return format!("exec sh -c '[ -f \"$0\" ] || exit 127; exec sh \"$0\" \"$@\"' {path} {args}");
     }
     let file = path.trim_start_matches("~/");
     format!(
