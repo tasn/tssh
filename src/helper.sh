@@ -129,7 +129,7 @@ tmux_ensure() {
 }
 tmux_attach() { exec tmux attach-session -t "=$S"; }
 
-screen_exists() { screen -ls 2>/dev/null | grep -q "[0-9]\.$S[[:space:]]"; }
+screen_exists() { screen -ls 2>/dev/null | grep -q "[0-9]\.${S}[[:space:]]"; }
 screen_ensure() {
   screen_exists || screen -dmS "$S" || die "cannot create screen session $S"
 }
