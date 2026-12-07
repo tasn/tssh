@@ -461,7 +461,7 @@ impl App {
             self.last_error = format!("no tssh sessions on {}", self.args.host);
             return;
         }
-        let mut rows = vec![["", "SESSION", "WINDOWS", "ATTACHED", "ACTIVE"].map(String::from).to_vec()];
+        let mut rows = vec![["", "SESSION", "ATTACHED", "WINDOWS", "ACTIVE"].map(String::from).to_vec()];
         for (i, s) in sessions.iter().enumerate() {
             let mut r = vec![format!("{})", i + 1)];
             r.extend(crate::list::cells(now, s));

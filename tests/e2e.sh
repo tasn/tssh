@@ -175,7 +175,7 @@ echo 'echo "welcome to the server"' >>"$HOME/.profile"
 "$TSSH" --list host >"$W/list.out" 2>"$W/list.err"
 list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
-check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *WINDOWS  *ATTACHED  *ACTIVE  *REJOIN'"
+check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *ATTACHED  *WINDOWS  *ACTIVE  *REJOIN'"
 check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
 check "list: -s session with -s command" "grep -q '^tssh-main .* tssh -s main host\$' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"

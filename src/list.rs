@@ -73,16 +73,16 @@ pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
     None
 }
 
-/// SESSION, WINDOWS, ATTACHED, ACTIVE.
+/// SESSION, ATTACHED, WINDOWS, ACTIVE.
 pub fn cells(now: u64, s: &Session) -> Vec<String> {
     vec![
         s.name.clone(),
-        s.windows.clone(),
         match s.attached {
             Some(true) => "yes".into(),
             Some(false) => "no".into(),
             None => "-".into(),
         },
+        s.windows.clone(),
         ago(now, s.activity),
     ]
 }
@@ -155,7 +155,7 @@ pub async fn run(args: &Args) -> i32 {
         eprintln!("no tssh sessions on {}", args.host);
         return 0;
     }
-    let mut rows = vec![["SESSION", "WINDOWS", "ATTACHED", "ACTIVE", "REJOIN"].map(String::from).to_vec()];
+    let mut rows = vec![["SESSION", "ATTACHED", "WINDOWS", "ACTIVE", "REJOIN"].map(String::from).to_vec()];
     for s in &sessions {
         let mut r = cells(now, s);
         r.push(join_command(args, &s.name));
