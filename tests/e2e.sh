@@ -42,6 +42,11 @@ start() { # NAME ARGS...
   shift
   O new-session -d -x 100 -y 30 -s "$n" "$TSSH $*; echo EXITED \$?; sleep 600"
 }
+start_env() { # NAME VAR=VALUE ARGS...
+  n=$1 e=$2
+  shift 2
+  O new-session -d -x 100 -y 30 -s "$n" "env $e $TSSH $*; echo EXITED \$?; sleep 600"
+}
 # The relay process (fake ssh, or the script(1) it execs) for a session name.
 relay_pid() {
   ps -eo pid=,args= | grep -E "^ *[0-9]+ (/bin/sh [^ ]*fake-ssh|script -qefc) " |
@@ -54,12 +59,48 @@ echo "workdir: $W"
 
 # 1. First join uploads the helper in-band and attaches.
 start a -A host -s main
-check "first join attaches" "wait_for 'I ls 2>/dev/null | grep -q \"main-.*(attached)\"' 5"
+check "first join attaches" "wait_for 'I ls 2>/dev/null | grep -q \"^main: .*(attached)\"' 5"
+A_PID=$(pgrep -n -x tssh)
 check "helper uploaded to cache" "ls $C/helper-*.sh >/dev/null 2>&1"
 check "cached helper identical to embedded" "cmp -s $C/helper-*.sh $ROOT/src/helper.sh"
 type_line a 'echo SOCK=$SSH_AUTH_SOCK'
 check "pane sees the stable agent link" "wait_for 'screen_of a | grep -q \"SOCK=$C/agent-tmux-main\"' 3"
 check "agent link points at a live socket" "[ -S $C/agent-tmux-main ]"
+
+# 1b. The multiplexer client runs in the user's login + interactive shell, exactly
+# like "ssh host": profile and rc files loaded, locale from them (fake sshd gives
+# LANG=C), and the real forwarded agent even if an rc file sets SSH_AUTH_SOCK.
+cat >"$HOME/.zprofile" <<'RC'
+export LANG=en_US.UTF-8 TSSH_T_PROFILE=zsh
+RC
+cat >"$HOME/.zshrc" <<'RC'
+export TSSH_T_RC=zsh SSH_AUTH_SOCK=/nonexistent/gpg-agent.ssh
+RC
+cat >"$HOME/.bash_profile" <<'RC'
+export LANG=en_US.UTF-8 TSSH_T_PROFILE=bash
+[ -f ~/.bashrc ] && . ~/.bashrc
+RC
+cat >"$HOME/.bashrc" <<'RC'
+export TSSH_T_RC=bash SSH_AUTH_SOCK=/nonexistent/gpg-agent.ssh
+RC
+for sh in zsh bash; do
+  shp=$(command -v $sh) || { echo "skip $sh (not installed)"; continue; }
+  start_env "l$sh" "FAKE_SSH_SHELL=$shp" -A host -s "l$sh"
+  if ! wait_for "I ls 2>/dev/null | grep -q \"^l$sh: .*(attached)\"" 5; then
+    bad "$sh: attaches"
+    continue
+  fi
+  wait_for "[ -f $C/agent-tmux-l$sh.owner ]" 3
+  id=$(cat "$C/agent-tmux-l$sh.owner")
+  envf=/proc/$(cat "$C/$id.pid")/environ
+  check "$sh: client env has profile vars" "tr '\\0' '\\n' <$envf | grep -qx TSSH_T_PROFILE=$sh"
+  check "$sh: client env has rc vars" "tr '\\0' '\\n' <$envf | grep -qx TSSH_T_RC=$sh"
+  check "$sh: client locale from profile" "tr '\\0' '\\n' <$envf | grep -qx LANG=en_US.UTF-8"
+  type_line "l$sh" "clear; printf '[10:31] \\360\\237\\214\\220 host ~ \\342\\235\\257\\n'"
+  check "$sh: UTF-8 prompt renders" "wait_for 'screen_of l$sh | grep -q \"^.10:31. 🌐 host ~ ❯\"' 3"
+  check "$sh: agent link uses the forwarded socket" "[ -S $C/agent-tmux-l$sh ]"
+  O send-keys -t "l$sh" C-b d
+done
 
 # 2. Hang: freeze the relay, type, expect a switch.
 first_sock=$(readlink "$C/agent-tmux-main")
@@ -84,26 +125,49 @@ check "session usable after outage" "wait_for 'screen_of a | grep -q \"^alive-af
 # 4. False alarm while output is flowing: candidate aborted.
 type_line a 'while :; do echo tick; sleep 0.1; done'
 sleep 0.5
-kill -USR1 "$(pgrep -x tssh | head -1)"
+kill -USR1 "$A_PID"
 check "busy active: candidate aborted" "wait_for 'grep -q \"aborting candidate\" $TSSH_LOG' 4"
 O send-keys -t a C-c
 
-# 5. A second invocation on the same session owns the agent; A's reconnect doesn't steal it.
+# 5. A second invocation with the same -s name joins the same session as a second
+# client, and owns the agent; A's reconnect doesn't steal it.
 start b -A host -s main
-check "second invocation attaches" "wait_for '[ \$(I ls | grep -c \"main-.*(attached)\") -eq 2 ]' 5"
+check "same -s name: two clients on one session" "wait_for '[ \$(I list-clients -t =main | wc -l) -eq 2 ]' 5"
+check "same -s name: no extra session" "[ \$(I ls | grep -c '^main') -eq 1 ]"
 b_id=$(cat "$C/agent-tmux-main.owner")
-kill -USR1 "$(pgrep -x tssh | head -1)"
+kill -USR1 "$A_PID"
 sleep 1.5
 check "first invocation's reconnect keeps B as owner" "[ \"\$(cat $C/agent-tmux-main.owner)\" = $b_id ]"
 O send-keys -t b C-b d
 check "detach exits 0" "wait_for 'screen_of b | grep -q \"EXITED 0\"' 4"
-check "detach removes B's grouped session" "! I ls | grep -q \"main-$b_id\""
+check "named session kept after B detaches" "[ \$(I list-clients -t =main | wc -l) -eq 1 ]"
 check "agent link handed back to A" "[ \"\$(cat $C/agent-tmux-main.owner)\" != $b_id ] && [ -S $C/agent-tmux-main ]"
+
+# 5b. Without -s, every invocation gets its own session (own windows); reconnects
+# return to it; detaching keeps it; --resume gets back to it.
+tsess() { I ls -F '#S' 2>/dev/null | grep -E '^tssh-[0-9a-f]{16}$'; }
+start d1 host
+wait_for '[ $(tsess | wc -l) -eq 1 ]' 5
+d1_s=$(tsess)
+start d2 host
+check "default: each invocation gets its own session" "wait_for '[ \$(tsess | wc -l) -eq 2 ]' 5"
+d2_s=$(tsess | grep -v "$d1_s")
+O send-keys -t d1 C-b c
+check "default: sessions have separate windows" "wait_for '[ \$(I list-windows -t =$d1_s | wc -l) -eq 2 ] && [ \$(I list-windows -t =$d2_s | wc -l) -eq 1 ]' 3"
+: >"$TSSH_LOG"
+kill -9 "$(relay_pid "$d1_s")"
+check "default: reconnect returns to the same session" "wait_for 'grep -q \"^.* attached\$\" $TSSH_LOG && [ \$(tsess | wc -l) -eq 2 ] && I list-clients -t =$d1_s | grep -q .' 6"
+O send-keys -t d1 C-b d
+check "default: detach exits 0" "wait_for 'screen_of d1 | grep -q \"EXITED 0\"' 4"
+check "default: detached session is kept" "I has-session -t =$d1_s && [ \$(I list-windows -t =$d1_s | wc -l) -eq 2 ]"
+start d3 --resume "${d1_s#tssh-}" host
+check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
+for d in d2 d3; do O send-keys -t $d C-b d; done
 
 # 6. Cached helper deleted: rejoin falls back to bootstrap.
 rm -f "$C"/helper-*.sh
 : >"$TSSH_LOG"
-kill -USR1 "$(pgrep -x tssh | head -1)"
+kill -USR1 "$A_PID"
 check "missing cache re-bootstraps" "wait_for 'grep -q \"uploading helper\" $TSSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 5"
 
 # 7. Batch auth failure: one foreground attempt shows the prompt.
@@ -128,7 +192,7 @@ check "missing backend exits 3 with message" "wait_for 'screen_of e2 | grep -q \
 
 # 9. Shell exit ends tssh cleanly.
 start x host -s solo
-wait_for 'I ls 2>/dev/null | grep -q "solo-.*(attached)"' 5
+wait_for 'I ls 2>/dev/null | grep -q "^solo: .*(attached)"' 5
 type_line x 'exit 0'
 check "shell exit ends tssh with 0" "wait_for 'screen_of x | grep -q \"EXITED 0\"' 4"
 

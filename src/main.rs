@@ -1,5 +1,6 @@
 mod app;
 mod args;
+mod completions;
 mod pty;
 mod term;
 mod watch;
@@ -32,6 +33,13 @@ fn main() {
         }
         args::Parsed::Version => {
             println!("tssh {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        args::Parsed::Completions(shell) => {
+            print!("{}", match shell {
+                args::Shell::Zsh => completions::ZSH,
+                args::Shell::Bash => completions::BASH,
+            });
             return;
         }
         args::Parsed::Run(a) => a,

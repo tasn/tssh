@@ -68,7 +68,10 @@ kick_ghost() {
 # of the owning invocation repoints it; others take it only if it is dead.
 
 agent_init() {
-  REAL_SOCK=${SSH_AUTH_SOCK:-}
+  # The forwarded socket, as sshd set it (saved before the login shell's rc files
+  # could change SSH_AUTH_SOCK).
+  REAL_SOCK=${TSSH_FWD_SOCK-${SSH_AUTH_SOCK:-}}
+  unset TSSH_FWD_SOCK
   ALINK=$DIR/agent-$B-$S
   ARECS=$DIR/agentrec-$B-$S
   SSH_AUTH_SOCK=$ALINK
@@ -113,15 +116,13 @@ agent_handoff() {
 
 # ---- backends ---------------------------------------------------------------
 
+# SESSION is either a shared, named session (tssh -s NAME) or the invocation's
+# own tssh-<ID>; either way all clients attach to the session itself.
 tmux_ensure() {
-  G=$S-$ID
   tmux has-session -t "=$S" 2>/dev/null ||
     tmux new-session -d -s "$S" || die "cannot create tmux session $S"
-  tmux has-session -t "=$G" 2>/dev/null ||
-    tmux new-session -d -t "=$S" -s "$G" || die "cannot create tmux session $G"
-  tmux set-option -t "=$G" @tssh_seen "$(date +%s)" >/dev/null 2>&1
 }
-tmux_attach() { exec tmux attach-session -t "=$S-$ID"; }
+tmux_attach() { exec tmux attach-session -t "=$S"; }
 
 screen_ensure() {
   screen -ls 2>/dev/null | grep -q "[0-9]\.$S[[:space:]]" ||
@@ -147,30 +148,32 @@ gc() {
   # Old helper versions (ours is touched on every prepare).
   touch "$0" 2>/dev/null
   find "$DIR" -name 'helper-*.sh' -mtime +30 -exec rm -f {} + 2>/dev/null
-  command -v tmux >/dev/null 2>&1 || return 0
-  now=$(date +%s)
-  h='[0-9a-f]'
-  h4=$h$h$h$h
-  tmux list-sessions -F '#{session_name} #{session_attached} #{@tssh_seen}' 2>/dev/null |
-    while read -r name att seen; do
-      # shellcheck disable=SC2254
-      case $name in *-$h4$h4$h4$h4) ;; *) continue ;; esac
-      [ "$att" = 0 ] || continue
-      case $seen in '' | *[!0-9]*) continue ;; esac
-      [ $((now - seen)) -gt 604800 ] && tmux kill-session -t "=$name" 2>/dev/null
-    done
 }
 
 check_args() {
   valid_id "$ID" || die "bad connection id"
+  [ -z "${NONCE+x}" ] || valid_id "$NONCE" || die "bad nonce"
+  case ${FRESH-0} in 0 | 1) ;; *) die "bad flag" ;; esac
   valid_name "$S" || die "bad session name"
   case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
 }
 
 # ---- commands ---------------------------------------------------------------
 
+# sshd runs a command through a plain "$SHELL -c", unlike an interactive login.
+# Re-run inside the user's shell as a login + interactive shell, so profile and rc
+# files load exactly as with "ssh host", and tmux runs in that environment.
 cmd_prepare() {
   [ $# -eq 5 ] || die "usage: prepare ID BACKEND SESSION NONCE FRESH"
+  ID=$1 B=$2 S=$3 NONCE=$4 FRESH=$5
+  check_args
+  TSSH_FWD_SOCK=${SSH_AUTH_SOCK:-}
+  export TSSH_FWD_SOCK
+  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-prepare $*"
+}
+
+cmd_login_prepare() {
+  [ $# -eq 5 ] || die "usage: login-prepare ID BACKEND SESSION NONCE FRESH"
   ID=$1 B=$2 S=$3 NONCE=$4 FRESH=$5
   check_args
   command -v "$B" >/dev/null 2>&1 || die "$B is not installed on this server"
@@ -208,11 +211,6 @@ cmd_release() {
   check_args
   agent_init
   lock
-  if [ "$B" = tmux ]; then
-    att=$(tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null |
-      while read -r name n; do [ "$name" = "$S-$ID" ] && echo "$n"; done)
-    [ "$att" = 0 ] && tmux kill-session -t "=$S-$ID" 2>/dev/null
-  fi
   agent_handoff
   rm -f "$DIR/$ID.pid"
   unlock
@@ -222,6 +220,7 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
 prepare) cmd_prepare "$@" ;;
+login-prepare) cmd_login_prepare "$@" ;;
 release) cmd_release "$@" ;;
 *) die "unknown command: $cmd" ;;
 esac

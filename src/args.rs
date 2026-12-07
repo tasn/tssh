@@ -26,7 +26,8 @@ impl Backend {
 pub struct Args {
     pub ssh_opts: Vec<String>,
     pub host: String,
-    pub session: String,
+    /// Named session to share; None: a new session per invocation (`tssh-<ID>`).
+    pub session: Option<String>,
     pub backend: Backend,
     pub resume: Option<String>,
 }
@@ -35,6 +36,13 @@ pub enum Parsed {
     Run(Args),
     Help,
     Version,
+    Completions(Shell),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Zsh,
+    Bash,
 }
 
 #[derive(Debug)]
@@ -52,11 +60,14 @@ usage: tssh [ssh options] [-s session] [-b tmux|screen|zellij] [--resume ID] hos
 Persistent SSH sessions backed by tmux, screen or zellij, reconnecting
 instantly after network changes, drops and sleep.
 
-  -s, --session NAME   multiplexer session (default: main) [A-Za-z0-9_-]
+  -s, --session NAME   attach to (or create) a named, shared session [A-Za-z0-9_-]
+                       default: a new session per invocation, tssh-<ID>
   -b, --backend NAME   tmux (default), screen or zellij
-      --resume ID      reuse a previous connection ID (keeps its tmux view)
+      --resume ID      reconnect as an earlier invocation (its tssh-<ID> session)
   -h, --help           show this help
   -V, --version        show version
+      --completions SHELL  print a completion script (zsh or bash), e.g. in ~/.zshrc:
+                           source <(tssh --completions zsh)
 
 All other options are passed to ssh (e.g. -A, -J, -p, -i, -o, -F, -l).
 Port forwarding (-L/-R/-D/-W) and -N/-f/-O/-M are not supported.
@@ -90,7 +101,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     let mut it = argv.into_iter();
     let mut ssh_opts = Vec::new();
     let mut host: Option<String> = None;
-    let mut session = String::from("main");
+    let mut session: Option<String> = None;
     let mut backend = Backend::Tmux;
     let mut resume = None;
 
@@ -117,13 +128,24 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                 }
                 "help" => return Ok(Parsed::Help),
                 "version" => return Ok(Parsed::Version),
+                "completions" => {
+                    let v = match inline {
+                        Some(v) => v,
+                        None => need(&mut it, &a)?,
+                    };
+                    return match v.as_str() {
+                        "zsh" => Ok(Parsed::Completions(Shell::Zsh)),
+                        "bash" => Ok(Parsed::Completions(Shell::Bash)),
+                        _ => Err(ArgError(format!("unknown shell '{v}' for --completions (zsh or bash)"))),
+                    };
+                }
                 "session" | "backend" | "resume" => {
                     let v = match inline {
                         Some(v) => v,
                         None => need(&mut it, &a)?,
                     };
                     match name {
-                        "session" => session = v,
+                        "session" => session = Some(v),
                         "backend" => backend = parse_backend(&v)?,
                         _ => resume = Some(v),
                     }
@@ -151,7 +173,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
                 if takes_arg {
                     let v = if !rest.is_empty() { rest } else { need(&mut it, &format!("-{c}"))? };
                     match c {
-                        's' => session = v,
+                        's' => session = Some(v),
                         'b' => backend = parse_backend(&v)?,
                         _ => {
                             ssh_opts.push(format!("-{c}"));
@@ -179,9 +201,10 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     }
 
     let host = host.ok_or_else(|| ArgError("missing host".into()))?;
-    if !valid_name(&session) {
-        return Err(ArgError(format!("invalid session name '{session}' (allowed: A-Z a-z 0-9 _ -)")));
-    }
+    if let Some(session) = &session
+        && !valid_name(session) {
+            return Err(ArgError(format!("invalid session name '{session}' (allowed: A-Z a-z 0-9 _ -)")));
+        }
     if let Some(r) = &resume
         && !valid_id(r) {
             return Err(ArgError(format!("invalid --resume ID '{r}' (16 hex digits)")));
@@ -205,7 +228,7 @@ mod tests {
         let a = run(&["-A", "-p", "2222", "host", "-s", "work", "--backend=screen"]);
         assert_eq!(a.ssh_opts, vec!["-A", "-p", "2222"]);
         assert_eq!(a.host, "host");
-        assert_eq!(a.session, "work");
+        assert_eq!(a.session.as_deref(), Some("work"));
         assert_eq!(a.backend, Backend::Screen);
     }
 
@@ -214,7 +237,16 @@ mod tests {
         let a = run(&["-Ap22", "-oFoo=bar", "-tt", "u@h", "--session", "x_1"]);
         assert_eq!(a.ssh_opts, vec!["-A", "-p", "22", "-o", "Foo=bar"]);
         assert_eq!(a.host, "u@h");
-        assert_eq!(a.session, "x_1");
+        assert_eq!(a.session.as_deref(), Some("x_1"));
+    }
+
+    #[test]
+    fn completions() {
+        let p = parse(["--completions", "zsh"].iter().map(|s| s.to_string())).unwrap();
+        assert!(matches!(p, Parsed::Completions(Shell::Zsh)));
+        let p = parse(["--completions=bash"].iter().map(|s| s.to_string())).unwrap();
+        assert!(matches!(p, Parsed::Completions(Shell::Bash)));
+        assert!(parse(["--completions", "fish"].iter().map(|s| s.to_string())).is_err());
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub struct App {
     args: Args,
     ssh: String,
     conn_id: String,
+    /// Multiplexer session: the named one, or this invocation's own `tssh-<ID>`.
+    session: String,
     helper_path: String,
     tx: mpsc::UnboundedSender<Ev>,
     pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>,
@@ -162,7 +164,9 @@ fn expects_echo(b: &[u8]) -> bool {
 impl App {
     fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
         let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(8));
+        let session = args.session.clone().unwrap_or_else(|| format!("tssh-{conn_id}"));
         App {
+            session,
             ssh: std::env::var("TSSH_SSH").unwrap_or_else(|_| "ssh".into()),
             helper_path: format!("~/.cache/tssh/helper-{}.sh", helper_hash()),
             args,
@@ -198,7 +202,7 @@ impl App {
             "prepare {} {} {} {} {}",
             self.conn_id,
             self.args.backend.name(),
-            self.args.session,
+            self.session,
             nonce,
             fresh
         )
@@ -660,14 +664,14 @@ mv -f \"$T\" \"$P\" || exit 3; fi; exec sh \"$P\" \"$@\"' tssh {args}"
         std::process::exit(code);
     }
 
-    /// Best effort: drop our grouped tmux session and hand off the agent link.
+    /// Best effort: hand off the agent link and drop our pidfile. The session is kept.
     async fn release(&self) {
         let remote = format!(
             "sh {} release {} {} {}",
             self.helper_path,
             self.conn_id,
             self.args.backend.name(),
-            self.args.session
+            self.session
         );
         let mut argv: Vec<String> = vec![
             "-T".into(),

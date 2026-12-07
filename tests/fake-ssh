@@ -24,7 +24,12 @@ while [ $# -gt 0 ]; do
 done
 host=$1; shift
 cmd=$1
-unset TMUX TMUX_PANE
+# Like sshd: run the command through the user's shell ("$SHELL -c", here via
+# script(1), which uses $SHELL) in a bare environment without the client's locale.
+unset TMUX TMUX_PANE LC_ALL LC_CTYPE
+LANG=C
+SHELL=${FAKE_SSH_SHELL:-/bin/sh}
+export LANG SHELL
 if [ "$agent" = 1 ]; then
   sock=${FAKE_AGENT_DIR:-/tmp}/agent.$$
   python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); time.sleep(1e6)' "$sock" &
@@ -33,9 +38,9 @@ if [ "$agent" = 1 ]; then
   SSH_AUTH_SOCK=$sock; export SSH_AUTH_SOCK
   trap 'kill $apid 2>/dev/null; rm -f "$sock"' EXIT
   trap 'exit 255' HUP TERM
-  cd "$HOME" && SHELL=/bin/sh script -qefc "$cmd" /dev/null
+  cd "$HOME" && script -qefc "$cmd" /dev/null
   rc=$?
   exit $rc
 fi
 # Relay through a second pty (like sshd), so freezing this process group cuts the link.
-cd "$HOME" && SHELL=/bin/sh exec script -qefc "$cmd" /dev/null
+cd "$HOME" && exec script -qefc "$cmd" /dev/null
