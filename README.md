@@ -1,5 +1,12 @@
 # tssh
 
+Reasons for existing:
+* Deeper integration with remote tmux as I always want tmux on the remote - so sessions.
+* Suspend laptop and coming back.
+* Agent working on reconnect to the remote tmux session.
+  * Agent working as you disconnect the yubikey.
+* Essentially fix a few papercuts that have been driving me mad.
+
 ssh into a tmux session that survives network changes, dropped connections
 and laptop sleep.
 
