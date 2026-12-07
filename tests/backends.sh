@@ -70,6 +70,9 @@ run() {
   sleep 1
   type_line "$B-a" 'M=kept'
   check "$B: shell works" "see $B-a 'echo \"one-\$M\"' one-kept"
+  # Panes get a normal tty (zellij copies the modes it starts with): raw would leave
+  # Enter as \r, which a shell without line editing (dash) never takes as a line.
+  check "$B: pane tty is not raw" "see $B-a 'stty -a | grep -qwE -- \"-icrnl|-echo\" || echo cooked-tty-ok' cooked-tty-ok"
   sid=$(sessions | head -1)
   check "$B: own session tssh-<ID>" "echo '$sid' | grep -qE '^tssh-[0-9a-f]{6}\$'"
   check "$B: pane uses the agent link" "see $B-a 'echo \"S=\$SSH_AUTH_SOCK\"' 'S=$C/agent-$B-$sid'"

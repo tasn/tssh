@@ -198,8 +198,14 @@ touch "$W/fail"
 start e1 host
 check "unreachable at startup exits 255" "wait_for 'screen_of e1 | grep -q \"EXITED 255\"' 4"
 rm -f "$W/fail"
-start e2 -b zellij host
-check "missing backend exits 3 with message" "wait_for 'screen_of e2 | grep -q \"EXITED 3\"' 4 && screen_of e2 | grep -q 'zellij is not installed'"
+missing=
+for b in zellij screen; do command -v $b >/dev/null 2>&1 || missing=$b; done
+if [ -n "$missing" ]; then
+  start e2 -b $missing host
+  check "missing backend exits 3 with message" "wait_for 'screen_of e2 | grep -q \"EXITED 3\"' 4 && screen_of e2 | grep -q '$missing is not installed'"
+else
+  echo "skip missing-backend check (screen and zellij both installed)"
+fi
 
 # 8b. Config file: backend from the top level, a [host.X] section, -b beats both.
 # The backend each client asked the server for is read from fake-ssh's log
