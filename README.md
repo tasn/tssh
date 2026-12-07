@@ -35,8 +35,9 @@ Both ends are plain ssh: tssh runs your `ssh` client, and on the server it
 is your normal sshd and login shell. Each connection is `ssh -tt host
 <command>`. The work on the server is done by a small POSIX sh script,
 kept in `~/.cache/tssh/helper-<hash>.sh`. On first connect the command is
-a short snippet that checks for the script and, if it's missing, reads it
-over the same connection. Reconnects just run `sh ~/.cache/tssh/helper-<hash>.sh`.
+a short snippet that checks for the script and, if it's missing or its
+checksum is wrong, reads it over the same connection and checks it again.
+Reconnects just run `sh ~/.cache/tssh/helper-<hash>.sh`.
 The script re-runs itself in your login shell (`$SHELL -l -i`, so your
 profile and rc files load as with plain ssh), makes sure the session
 exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
