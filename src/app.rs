@@ -80,7 +80,7 @@ pub struct App {
     conn_id: String,
     /// Multiplexer session: `tssh-NAME` for -s NAME, or this invocation's own `tssh-<ID>`.
     session: String,
-    /// `--resume` without an ID: the first connection lists the sessions to choose from.
+    /// `-s` without a name: the first connection lists the sessions to choose from.
     pick_pending: bool,
     /// The sessions on offer while the user is choosing, and what they typed.
     picking: Option<Vec<String>>,
@@ -149,7 +149,7 @@ fn expects_echo(b: &[u8]) -> bool {
 
 impl App {
     fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
-        let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(ID_BYTES));
+        let conn_id = rand_hex(ID_BYTES);
         let session = format!("tssh-{}", args.session.as_deref().unwrap_or(&conn_id));
         App {
             session,
@@ -190,11 +190,8 @@ impl App {
         if self.pick_pending {
             return format!("pick {} {nonce}", self.args.backend.name());
         }
-        let fresh = match (self.attached_once, &self.args.resume) {
-            (true, _) => 0,
-            (false, Some(_)) => 1,
-            (false, None) => 2, // new invocation: the server checks the ID is unused
-        };
+        // New invocation: the server checks the ID is unused.
+        let fresh = if self.attached_once { 0 } else { 2 };
         format!(
             "prepare {} {} {} {} {}",
             self.conn_id,
@@ -458,7 +455,7 @@ impl App {
         }
     }
 
-    // ---- --resume without an ID ---------------------------------------------
+    // ---- -s without a name ----------------------------------------------------
 
     fn show_picker(&mut self, list: &str) {
         let nonce = self.candidate.as_ref().unwrap().nonce.clone();
@@ -517,10 +514,6 @@ impl App {
                     let name = names[i - 1].clone();
                     self.picking = None;
                     self.pick_pending = false;
-                    // An invocation's own session: become that invocation (as --resume ID).
-                    if let Some(id) = name.strip_prefix("tssh-").filter(|r| crate::args::valid_id(r)) {
-                        self.conn_id = id.to_string();
-                    }
                     crate::log(&format!("picked {name}"));
                     self.session = name;
                     let c = self.candidate.as_ref().unwrap();
@@ -573,7 +566,7 @@ impl App {
 
     async fn on_candidate_failed(&mut self, c: Conn, code: i32) {
         let initial = !self.attached_once && c.foreground;
-        if initial && code == EXIT_ID_TAKEN && !self.pick_pending && self.args.resume.is_none() {
+        if initial && code == EXIT_ID_TAKEN && !self.pick_pending {
             self.id_retries += 1;
             if self.id_retries <= 5 {
                 self.conn_id = rand_hex(ID_BYTES);
@@ -742,8 +735,9 @@ impl App {
         if let Some(m) = msg {
             eprintln!("\r\ntssh: {m}");
         }
-        if !release && self.attached_once {
-            // Lost it for good (auth failed, gave up...): the session is still there.
+        if self.attached_once {
+            // Detached, or lost it for good (auth failed, gave up...). After the
+            // session's last shell exits there's nothing to rejoin, but the hint is harmless.
             eprintln!("To rejoin run: {}", crate::list::join_command(&self.args, &self.session));
         }
         if release && self.attached_once {

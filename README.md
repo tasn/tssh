@@ -23,12 +23,12 @@ trouble on:
 - ssh exiting
 
 While there is no connection, a status line shows on the bottom row and
-tssh keeps retrying. Ctrl-C quits. If tssh gives up (Ctrl-C, or the login
-fails, e.g. a security key that isn't there after wake), the session stays
-on the server and tssh prints how to get back to it:
+tssh keeps retrying. Ctrl-C quits. Whenever tssh exits (you detach, it
+gives up, or the login fails, e.g. a security key that isn't there after
+wake), the session stays on the server and tssh prints how to get back:
 
     tssh: authentication failed
-    To rejoin run: tssh --resume 0e28e1 -A host
+    To rejoin run: tssh -s 0e28e1 -A host
 
 Both ends are plain ssh: tssh runs your `ssh` client, and on the server it
 is your normal sshd and login shell. Each connection is `ssh -tt host
@@ -43,27 +43,26 @@ exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
 ## Sessions
 
     tssh host            new session per invocation, named tssh-<id>
-    tssh -s work host    attach to (or create) the shared session tssh-work
-    tssh --resume <id|name> host
-                         rejoin tssh-<id> or tssh-<name>
-    tssh --resume host   choose one of the host's tssh sessions
+    tssh -s work host    join tssh-work, creating it if needed
+    tssh -s 0e28e1 host  rejoin an earlier invocation's session
+    tssh -s host         choose one of the host's tssh sessions
 
 tssh never kills sessions. Detach (`C-b d`) and the session stays on the
 server, as with plain tmux. To see what's there before connecting:
 
     $ tssh --list host
-    SESSION                ATTACHED  WINDOWS  ACTIVE  REJOIN
-    tssh-77c1a0  yes       1        now     tssh --resume 77c1a0 host
-    tssh-work              no        2        5m ago  tssh --resume work host
-    tssh-0e28e1  no        3        2h ago  tssh --resume 0e28e1 host
+    SESSION      ATTACHED  WINDOWS  ACTIVE  REJOIN
+    tssh-77c1a0  yes       1        now     tssh -s 77c1a0 host
+    tssh-work    no        2        5m ago  tssh -s work host
+    tssh-0e28e1  no        3        2h ago  tssh -s 0e28e1 host
 
 Only `tssh-` sessions are listed, so your other tmux sessions stay out of
 the way. To join one back, run its REJOIN command, or let tssh ask:
 
-    $ tssh --resume host
-        SESSION                ATTACHED  WINDOWS  ACTIVE
+    $ tssh -s host
+        SESSION      ATTACHED  WINDOWS  ACTIVE
     1)  tssh-77c1a0  yes       1        now
-    2)  tssh-work              no        2        5m ago
+    2)  tssh-work    no        2        5m ago
     3)  tssh-0e28e1  no        3        2h ago
     Resume which session? [1-3] 3
 
@@ -71,14 +70,13 @@ The list comes over the same connection that then attaches, so you log in
 once.
 
 `ATTACHED yes` can be a dead laptop that the server hasn't noticed yet.
-Rejoining with `--resume` disconnects it.
 
 To hand an existing tmux session over to tssh, give it the `tssh-` prefix
 on the server:
 
     tmux rename-session -t work tssh-work
 
-It then shows up in `--list`, and `tssh --resume work host` joins it.
+It then shows up in `--list`, and `tssh -s work host` joins it.
 
 ## Agent forwarding
 
@@ -108,9 +106,8 @@ the other checks still trigger reconnects.
 
 ## Options
 
-    -s, --session NAME     shared session tssh-NAME [A-Za-z0-9_-]
+    -s, --session [NAME]   join or create tssh-NAME [A-Za-z0-9_-]; no NAME: choose
     -b, --backend NAME     tmux (default), screen, zellij; see Config
-        --resume [ID]      reattach as an earlier invocation; no ID: choose
         --list             list tssh sessions on the host
         --completions SH   print completion script (bash, zsh, fish, ...)
 

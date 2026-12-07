@@ -5,7 +5,7 @@
 #   sh helper.sh pick BACKEND NONCE   (list, then "pick NONCE ID SESSION" -> prepare)
 # Exit codes: 3 = helper error, 4 = ID already in use (FRESH=2). Never 255
 # (reserved by ssh for connection errors).
-# FRESH: 0 = reconnect, 1 = first connect of an invocation (--resume, pick),
+# FRESH: 0 = reconnect, 1 = first connect after choosing a session (pick),
 # 2 = first connect of a new invocation, whose random ID must not be in use.
 # Keep this file free of "\r" and of lines longer than ~1000 bytes: it is uploaded
 # line by line over a tty in canonical mode.
@@ -271,7 +271,7 @@ cmd_login_list() {
   list_sessions
 }
 
-# tssh --resume without an ID: list the sessions, let the client choose one,
+# tssh -s without a name: list the sessions, let the client choose one,
 # then continue as prepare (in the same login shell, over the same connection).
 cmd_pick() {
   list_args "$@"

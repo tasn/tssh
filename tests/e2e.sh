@@ -147,7 +147,7 @@ check "named session kept after B detaches" "[ \$(I list-clients -t =tssh-main |
 check "agent link handed back to A" "[ \"\$(cat $C/agent-tmux-tssh-main.owner)\" != $b_id ] && [ -S $C/agent-tmux-tssh-main ]"
 
 # 5b. Without -s, every invocation gets its own session (own windows); reconnects
-# return to it; detaching keeps it; --resume gets back to it.
+# return to it; detaching keeps it (and prints how to rejoin); -s ID gets back to it.
 tsess() { I ls -F '#S' 2>/dev/null | grep -E '^tssh-[0-9a-f]{6}$'; }
 start d1 host
 wait_for '[ $(tsess | wc -l) -eq 1 ]' 5
@@ -162,9 +162,10 @@ kill -9 -"$(relay_pid "$d1_s")"
 check "default: reconnect returns to the same session" "wait_for 'grep -q \"^.* attached\$\" $TSSH_LOG && [ \$(tsess | wc -l) -eq 2 ] && I list-clients -t =$d1_s | grep -q .' 6"
 O send-keys -t d1 C-b d
 check "default: detach exits 0" "wait_for 'screen_of d1 | grep -q \"EXITED 0\"' 4"
+check "default: detach prints how to rejoin" "screen_of d1 | grep -q '^To rejoin run: tssh -s ${d1_s#tssh-} host\$'"
 check "default: detached session is kept" "I has-session -t =$d1_s && [ \$(I list-windows -t =$d1_s | wc -l) -eq 2 ]"
-start d3 --resume "${d1_s#tssh-}" host
-check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
+start d3 -s "${d1_s#tssh-}" host
+check "default: -s ID rejoins it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 for d in d2 d3; do O send-keys -t $d C-b d; done
 
 # 5a. IDs are 6 hex digits; a new invocation's ID that is already in use (its
@@ -187,32 +188,32 @@ echo 'echo "welcome to the server"' >>"$HOME/.profile"
 list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
 check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *ATTACHED  *WINDOWS  *ACTIVE  *REJOIN'"
-check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
-check "list: -s session with --resume command" "grep -q '^tssh-main .* tssh --resume main host\$' $W/list.out"
+check "list: invocation session with -s command" "grep -q '^$d1_s .* tssh -s ${d1_s#tssh-} host\$' $W/list.out"
+check "list: named session with -s command" "grep -q '^tssh-main .* tssh -s main host\$' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
 "$TSSH" -A -p 22 --list host >"$W/list2.out" 2>&1
-check "list: rejoin keeps ssh options" "grep -q 'tssh --resume ${d1_s#tssh-} -A -p 22 host\$' $W/list2.out"
+check "list: rejoin keeps ssh options" "grep -q 'tssh -s ${d1_s#tssh-} -A -p 22 host\$' $W/list2.out"
 sed -i '/welcome to the server/d' "$HOME/.profile"
 
-# 5d. --resume without an ID lists the sessions over the same connection and
+# 5d. -s without a name lists the sessions over the same connection and
 # resumes the chosen one; a lost connection that can't come back prints how to rejoin.
-n_prep=$(grep -c "prepare ${d1_s#tssh-} " "$FAKE_SSH_LOG")
-start p --resume host
+n_prep=$(grep -c "tmux $d1_s " "$FAKE_SSH_LOG")
+start p -s host
 check "pick: menu shown" "wait_for 'screen_of p | grep -q \"Resume which session?\"' 5"
 check "pick: other tmux sessions hidden" "! screen_of p | grep -q not-tssh"
 pick_n=$(screen_of p | grep " $d1_s " | sed 's/^ *\([0-9]*\)).*/\1/')
 O send-keys -t p "$pick_n" Enter
 check "pick: resumes the chosen session" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
-check "pick: one ssh connection" "[ \$(grep -c 'fake-ssh.*pick tmux' $FAKE_SSH_LOG) -eq 1 ] && [ \$(grep -c \"prepare ${d1_s#tssh-} \" $FAKE_SSH_LOG) -eq $n_prep ]"
+check "pick: one ssh connection" "[ \$(grep -c 'fake-ssh.*pick tmux' $FAKE_SSH_LOG) -eq 1 ] && [ \$(grep -c \"tmux $d1_s \" $FAKE_SSH_LOG) -eq $n_prep ]"
 touch "$W/deny"
 kill -9 -"$(relay_pid_of " pick tmux ")"
 check "lost: password prompt shown" "wait_for 'screen_of p | grep -q \"password:\"' 5"
 O send-keys -t p Enter
-check "lost: prints how to rejoin" "wait_for 'screen_of p | grep -q \"EXITED 255\"' 4 && screen_of p | grep -q '^To rejoin run: tssh --resume ${d1_s#tssh-} host\$'"
+check "lost: prints how to rejoin" "wait_for 'screen_of p | grep -q \"EXITED 255\"' 4 && screen_of p | grep -q '^To rejoin run: tssh -s ${d1_s#tssh-} host\$'"
 rm -f "$W/deny"
-start p2 --resume host
+start p2 -s host
 wait_for 'screen_of p2 | grep -q "Resume which session?"' 5
 O send-keys -t p2 q
 check "pick: q quits" "wait_for 'screen_of p2 | grep -q \"EXITED 1\"' 4"

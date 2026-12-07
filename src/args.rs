@@ -1,6 +1,6 @@
 //! Command-line parsing (clap). tssh accepts ssh's own options (passed through,
 //! in order, to every ssh it runs) plus its own: -s/--session, -b/--backend,
-//! --resume, --list, --completions.
+//! --list, --completions.
 //! Note: -s and -b are taken by tssh, so ssh's -s (subsystem) and -b (bind address)
 //! are unavailable (use -o BindAddress=... for the latter).
 
@@ -44,8 +44,7 @@ pub struct Args {
     pub backend: Backend,
     /// Given with -b/--backend (otherwise the config file may choose).
     pub backend_set: bool,
-    pub resume: Option<String>,
-    /// `--resume` without an ID: choose from the server's sessions.
+    /// `-s` without a name: choose from the server's sessions.
     pub pick: bool,
     /// `--list`: print the server's tssh sessions instead of connecting.
     pub list: bool,
@@ -136,7 +135,9 @@ pub fn command() -> Command {
                 .short('s')
                 .long("session")
                 .value_name("NAME")
-                .help("attach to (or create) the shared session tssh-NAME [A-Za-z0-9_-]\n(default: a new session per invocation, tssh-<ID>)"),
+                .num_args(0..=1)
+                .default_missing_value("")
+                .help("join (or create) session tssh-NAME [A-Za-z0-9_-]; without NAME,\nchoose from the server's tssh sessions\n(default: a new session per invocation, tssh-<ID>)"),
         )
         .arg(
             Arg::new("backend")
@@ -147,19 +148,10 @@ pub fn command() -> Command {
                 .help("multiplexer on the server (default: tmux, or the config file's)"),
         )
         .arg(
-            Arg::new("resume")
-                .long("resume")
-                .value_name("SESSION")
-                .num_args(0..=1)
-                .default_missing_value("")
-                .conflicts_with("session")
-                .help("rejoin a session: an invocation's ID (tssh-<ID>) or a name (tssh-NAME);\nwithout one, choose from the server's tssh sessions"),
-        )
-        .arg(
             Arg::new("list")
                 .long("list")
                 .action(ArgAction::SetTrue)
-                .conflicts_with_all(["session", "resume"])
+                .conflicts_with("session")
                 .help("list the server's tssh sessions and how to rejoin them"),
         )
         .arg(
@@ -208,9 +200,6 @@ fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub fn valid_id(s: &str) -> bool {
-    s.len() == 6 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
 
 /// The pass-through ssh options, in command-line order.
 fn ssh_opts(m: &ArgMatches) -> Vec<String> {
@@ -254,23 +243,15 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         }
     }
     let mut host = m.get_one::<String>("host").cloned();
-    let mut session = m.get_one::<String>("session").cloned();
-    // --resume's ID is optional, so in "tssh --resume host" clap reads the host as the ID.
-    let (resume, pick) = match m.get_one::<String>("resume").map(String::as_str) {
+    // -s's NAME is optional, so in "tssh -s host" clap reads the host as the name.
+    let (session, pick) = match m.get_one::<String>("session").map(String::as_str) {
         None => (None, false),
         Some("") => (None, true),
-        // "tssh --resume c0ffee" is a host named c0ffee, not an ID.
         Some(v) if host.is_none() => {
             host = Some(v.to_string());
             (None, true)
         }
-        // An invocation's ID: become that invocation (its agent link, its pidfile).
-        Some(v) if valid_id(v) => (Some(v.to_string()), false),
-        // Any other name: its session, as with -s.
-        Some(v) => {
-            session = Some(v.to_string());
-            (None, false)
-        }
+        Some(v) => (Some(v.to_string()), false),
     };
     if let Some(s) = &session
         && !valid_name(s)
@@ -285,7 +266,6 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         session,
         backend: backend.unwrap_or(Backend::Tmux),
         backend_set: backend.is_some(),
-        resume,
         pick,
         list: m.get_flag("list"),
     }))
@@ -345,25 +325,19 @@ mod tests {
     }
 
     #[test]
-    fn resume() {
-        let a = run(&["--resume", "0a1b2c", "h"]);
-        assert_eq!(a.resume.as_deref(), Some("0a1b2c"));
+    fn session_and_pick() {
+        let a = run(&["-s", "0a1b2c", "h"]);
+        assert_eq!(a.session.as_deref(), Some("0a1b2c"));
         assert!(!a.pick);
-        let a = run(&["--resume", "h"]);
-        assert!(a.pick && a.resume.is_none());
+        let a = run(&["-s", "h"]);
+        assert!(a.pick && a.session.is_none());
         assert_eq!(a.host, "h");
-        let a = run(&["h", "--resume"]);
+        let a = run(&["h", "-s"]);
         assert!(a.pick);
-        let a = run(&["--resume", "-A", "h"]);
+        let a = run(&["--session", "-A", "h"]);
         assert!(a.pick);
         assert_eq!(a.ssh_opts, vec!["-A"]);
-        assert!(parsed(&["--resume", "-s", "x", "h"]).is_err());
-        let a = run(&["--resume", "work", "h"]);
-        assert_eq!(a.session.as_deref(), Some("work"));
-        assert!(a.resume.is_none() && !a.pick);
-        let a = run(&["--resume", "0e28e1ccdae8673a", "h"]);
-        assert_eq!(a.session.as_deref(), Some("0e28e1ccdae8673a"));
-        assert!(parsed(&["--resume", "bad name", "h"]).is_err());
+        assert!(parsed(&["--resume", "x", "h"]).is_err());
     }
 
     #[test]

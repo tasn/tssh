@@ -1,5 +1,5 @@
 //! `tssh --list host`: show the server's tssh sessions and how to rejoin each.
-//! Also the session table for `tssh --resume host` (see app.rs).
+//! Also the session table for `tssh -s host` (see app.rs).
 
 use crate::args::{Args, Backend};
 use crate::remote;
@@ -33,10 +33,10 @@ fn ago(now: u64, t: Option<u64>) -> String {
 }
 
 /// The command that rejoins session `name`, with the same ssh options and backend
-/// as this call: `--resume X` for `tssh-X` (an invocation's ID or a name).
+/// as this call: `-s X` for `tssh-X` (an invocation's ID or a name).
 pub fn join_command(args: &Args, name: &str) -> String {
     let rest = name.strip_prefix("tssh-").unwrap_or(name);
-    let mut v = vec!["tssh".to_string(), "--resume".into(), rest.to_string()];
+    let mut v = vec!["tssh".to_string(), "-s".into(), rest.to_string()];
     if args.backend != Backend::Tmux {
         v.extend(["-b".into(), args.backend.name().into()]);
     }
@@ -191,11 +191,10 @@ mod tests {
             session: None,
             backend: Backend::Tmux,
             backend_set: false,
-            resume: None,
             pick: false,
             list: true,
         };
-        assert_eq!(join_command(&args, "tssh-0a1b2c"), "tssh --resume 0a1b2c -A -o 'User=a b' box");
-        assert_eq!(join_command(&args, "tssh-work"), "tssh --resume work -A -o 'User=a b' box");
+        assert_eq!(join_command(&args, "tssh-0a1b2c"), "tssh -s 0a1b2c -A -o 'User=a b' box");
+        assert_eq!(join_command(&args, "tssh-work"), "tssh -s work -A -o 'User=a b' box");
     }
 }
