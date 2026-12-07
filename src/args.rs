@@ -119,7 +119,8 @@ const AFTER_HELP: &str = "\
 Other ssh options are passed to ssh as is (-A, -J, -p, -i, -o, -F, -l, ...).
 Port forwarding (-L/-R/-D/-W) and -N/-f/-O/-M are not supported.
 The default backend can be set in ~/.config/tssh/config.toml (top level or [host.NAME]).
-Send SIGUSR1 to force a reconnect.";
+A dead connection is noticed by ssh's keepalive (6-8s). To end one sooner, type
+<return>~. (return, ~, .): ssh exits and tssh reconnects. SIGUSR1 also forces one.";
 
 fn ssh_id(c: char) -> String {
     format!("ssh-{c}")

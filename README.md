@@ -11,16 +11,17 @@ zellij). Nothing is installed: no daemon, no open ports, no root.
 
 ## How it works
 
-When the connection looks broken, tssh opens a new ssh connection in the
-background. If the old one recovers first, the new one is dropped.
-Otherwise tssh switches to the new one and reattaches. tssh checks for
-trouble on:
+When ssh exits because the connection died, tssh opens a new one and
+reattaches to the same session. tssh doesn't guess: a quiet connection is
+left alone until ssh's keepalive gives up on it, after 6 to 8 seconds (2s
+interval, 3 misses; set your own with `-o ServerAliveInterval=N -o
+ServerAliveCountMax=N`).
 
-- a network change (Linux)
-- wake from sleep
-- a keystroke that gets no reply
-- `SIGCONT`, `SIGUSR1`
-- ssh exiting
+If you can tell it's dead sooner, end it yourself: press the return (enter)
+key, then `~`, then `.`. That's `<return>~.`, ssh's own disconnect sequence;
+ssh exits and tssh reconnects right away. Inside a nested ssh, use
+`<return>~~.` to reach the inner one. `kill -USR1` on tssh also forces a
+reconnect.
 
 While there is no connection, a status line shows on the bottom row and
 tssh keeps retrying. Ctrl-C quits. Whenever tssh exits (you detach, it
@@ -85,8 +86,7 @@ agent is used.
     cargo build --release
     cp target/release/tssh ~/.local/bin/
 
-Linux and macOS. On macOS, network-change detection is not implemented yet;
-the other checks still trigger reconnects.
+Linux and macOS.
 
 ## Completion
 

@@ -5,7 +5,6 @@ mod list;
 mod pty;
 mod remote;
 mod term;
-mod watch;
 
 use std::io::Write;
 

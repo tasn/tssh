@@ -54,18 +54,24 @@ for sh in zsh bash; do
   O send-keys -t "l$sh" C-b d
 done
 
-# 2. Hang: freeze the relay, type, expect a switch.
+# 2. A hung link is left alone (no guessing from unanswered input); tssh
+# reconnects once ssh gives up on it (its keepalive; here the relay is killed).
 first_sock=$(readlink "$C/agent-tmux-tssh-main")
+: >"$TSSH_LOG"
 kill -STOP -"$(relay_pid tssh-main)"
 type_line a 'echo typed-into-hang'
-check "unanswered input triggers switch" "wait_for 'grep -q \"switching to conn 2 (Some(Unanswered))\" $TSSH_LOG' 5"
-check "attached again" "wait_for '[ \$(grep -c \"^.* attached\$\" $TSSH_LOG) -ge 2 ]' 3"
+sleep 3
+check "hung link: no reconnect on unanswered input" "! grep -q 'suspect\\|switching' $TSSH_LOG"
+kill -9 -"$(relay_pid tssh-main)"
+check "reconnects when ssh gives up" "wait_for 'grep -q \"switching to conn [0-9]* (Some(Dead))\" $TSSH_LOG' 5"
+check "attached again" "wait_for 'grep -q \"^.* attached\$\" $TSSH_LOG' 3"
 type_line a 'clear; echo alive-after-hang'
 check "session usable after switch" "wait_for 'screen_of a | grep -q \"^alive-after-hang\"' 3"
 check "agent link repointed" "[ \"\$(readlink $C/agent-tmux-tssh-main)\" != \"$first_sock\" ] && [ -S $C/agent-tmux-tssh-main ]"
 check "only rejoin skipped bootstrap" "[ \$(grep -c 'bootstrap=false' $TSSH_LOG) -ge 1 ]"
 
 # 3. Dead link with the network down, then back.
+: >"$TSSH_LOG"
 touch "$W/fail"
 kill -9 -"$(relay_pid tssh-main)"
 check "status line shown while down" "wait_for 'screen_of a | grep -q \"reconnecting to host\"' 3"
@@ -74,11 +80,11 @@ check "reconnects when network returns" "wait_for 'grep -q \"switching to .*(Som
 type_line a 'clear; echo alive-after-outage'
 check "session usable after outage" "wait_for 'screen_of a | grep -q \"^alive-after-outage\"' 3"
 
-# 4. False alarm while output is flowing: candidate aborted.
+# 4. SIGUSR1 forces a reconnect, even while the link is visibly alive.
 type_line a 'while :; do echo tick; sleep 0.1; done'
 sleep 0.5
 kill -USR1 "$A_PID"
-check "busy active: candidate aborted" "wait_for 'grep -q \"aborting candidate\" $TSSH_LOG' 4"
+check "SIGUSR1 reconnects" "wait_for 'grep -q \"switching to conn [0-9]* (Some(Manual))\" $TSSH_LOG' 4"
 O send-keys -t a C-c
 
 # 5. -s main is tmux session tssh-main. A second invocation with the same -s name joins the same session as a second
@@ -169,8 +175,7 @@ O send-keys -t p2 q
 check "pick: q quits" "wait_for 'screen_of p2 | grep -q \"EXITED 1\"' 4"
 I kill-session -t =not-tssh
 
-# 6. Cached helper deleted: rejoin falls back to bootstrap. (Drop the connection
-# rather than SIGUSR1: any tmux redraw would count as recovery and abort the switch.)
+# 6. Cached helper deleted: rejoin falls back to bootstrap.
 rm -f "$C"/helper-*.sh
 : >"$TSSH_LOG"
 kill -9 -"$(relay_pid tssh-main)"

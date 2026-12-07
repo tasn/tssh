@@ -1,17 +1,16 @@
-//! The connection state machine: ACTIVE / CANDIDATE / DISCONNECTED with
-//! make-before-break switching. Everything runs on one task fed by one channel.
+//! The connection state machine: ACTIVE / CANDIDATE / DISCONNECTED. tssh
+//! reconnects when ssh exits (its keepalive gave up, `<return>~.`, the link
+//! dropped) or on SIGUSR1; it never guesses that a quiet connection is dead.
+//! Everything runs on one task fed by one channel.
 
 use crate::args::Args;
 use crate::pty::{self, PtyChild, PtyEvent};
 use crate::remote::{self, rand_hex};
 use crate::term;
-use crate::watch::WakeDetector;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 
-const UNANSWERED_BASE: Duration = Duration::from_millis(1500);
-const UNANSWERED_MAX: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS_WHILE_ALIVE: u32 = 6;
 /// Exit code of `sh FILE` when FILE is missing.
 const EXIT_NOT_FOUND: i32 = 127;
@@ -24,7 +23,6 @@ enum Ev {
     Stdin(Vec<u8>),
     StdinClosed,
     Pty(u64, PtyEvent),
-    NetChange,
     Winch,
     Cont,
     Tstp,
@@ -59,17 +57,11 @@ struct Conn {
 enum Reason {
     Startup,
     Dead,
-    Net,
-    Wake,
-    Unanswered,
-    Cont,
     Manual,
 }
 
 struct Suspicion {
     reason: Reason,
-    /// active_rx at the time of the trigger: any increase means the active recovered.
-    rx_mark: u64,
     attempts: u32,
     next_attempt: Option<Instant>,
 }
@@ -97,10 +89,6 @@ pub struct App {
     /// The helper is known to be installed (checked on the first join only).
     helper_ok: bool,
 
-    active_rx: u64,
-    pending_tx_since: Option<Instant>,
-    unanswered_after: Duration,
-    unanswered_fired: bool,
 
     suspicion: Option<Suspicion>,
     disconnected_since: Option<Instant>,
@@ -108,8 +96,6 @@ pub struct App {
     last_error: String,
     input_queue: Vec<u8>,
     ws: libc::winsize,
-    wake: WakeDetector,
-    last_wake_check: Instant,
     last_status: Option<Instant>,
 }
 
@@ -138,15 +124,6 @@ fn last_line(buf: &[u8]) -> String {
     s.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 
-/// Input likely to produce an echo. A lone control byte (e.g. the tmux prefix
-/// C-b, or Esc) often produces no output, so it doesn't arm the unanswered-input timer.
-fn expects_echo(b: &[u8]) -> bool {
-    if b.len() > 1 && b[0] == 0x1b {
-        return true; // escape sequence (arrows, etc.)
-    }
-    b.iter().any(|&c| (0x20..0x7f).contains(&c) || c == b'\r' || c == 0x7f || c >= 0x80)
-}
-
 impl App {
     fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
         let conn_id = rand_hex(ID_BYTES);
@@ -168,18 +145,12 @@ impl App {
             candidate: None,
             attached_once: false,
             helper_ok: false,
-            active_rx: 0,
-            pending_tx_since: None,
-            unanswered_after: UNANSWERED_BASE,
-            unanswered_fired: false,
             suspicion: None,
             disconnected_since: None,
             batch_auth_failed: false,
             last_error: String::new(),
             input_queue: Vec::new(),
             ws: term::winsize(),
-            wake: WakeDetector::new(),
-            last_wake_check: Instant::now(),
             last_status: None,
         }
     }
@@ -262,7 +233,6 @@ impl App {
             None => {
                 self.suspicion = Some(Suspicion {
                     reason,
-                    rx_mark: self.active_rx,
                     attempts: 0,
                     next_attempt: Some(Instant::now()),
                 })
@@ -326,32 +296,15 @@ impl App {
 
     fn on_ready(&mut self) {
         let mut cand = self.candidate.take().unwrap();
-        let recovered = match (&self.active, &self.suspicion) {
-            (Some(a), Some(s)) => a.phase == Phase::Attached && self.active_rx > s.rx_mark,
-            _ => false,
-        };
         let reason = self.suspicion.as_ref().map(|s| s.reason);
         self.suspicion = None;
-        if recovered {
-            crate::log("active recovered; aborting candidate");
-            cand.pty.write(format!("abort {}\n", cand.nonce).as_bytes());
-            // Dropping kills it; the helper treats EOF/HUP as abort too.
-            return;
-        }
         crate::log(&format!("switching to conn {} ({reason:?})", cand.id));
-        if matches!(reason, Some(Reason::Unanswered)) {
-            // If the new connection also stays silent, the remote just doesn't echo
-            // (password prompt...): back off rather than flap.
-            self.unanswered_after = (self.unanswered_after * 2).min(UNANSWERED_MAX);
-        }
         cand.pty.write(format!("go {}\n", cand.nonce).as_bytes());
         cand.phase = Phase::Attaching;
         cand.buf.clear();
         if let Some(mut old) = self.active.take() {
             old.pty.kill();
         }
-        self.pending_tx_since = None;
-        self.unanswered_fired = false;
         self.active = Some(cand);
     }
 
@@ -370,10 +323,6 @@ impl App {
             match a.phase {
                 Phase::Attached => {
                     term::write_out(&data);
-                    self.active_rx += 1;
-                    if self.pending_tx_since.take().is_some() && !self.unanswered_fired {
-                        self.unanswered_after = UNANSWERED_BASE; // echo seen in time
-                    }
                 }
                 Phase::Attaching => {
                     a.buf.extend_from_slice(&data);
@@ -389,7 +338,6 @@ impl App {
                         self.helper_ok = true;
                         self.disconnected_since = None;
                         self.last_status = None;
-                        self.active_rx += 1;
                         term::write_out(&rest);
                         let q = std::mem::take(&mut self.input_queue);
                         if !q.is_empty() {
@@ -634,9 +582,6 @@ impl App {
         match &self.active {
             Some(a) if a.phase == Phase::Attached => {
                 a.pty.write(&data);
-                if self.pending_tx_since.is_none() && expects_echo(&data) {
-                    self.pending_tx_since = Some(Instant::now());
-                }
             }
             Some(_) => self.input_queue.extend_from_slice(&data),
             None => {
@@ -652,18 +597,6 @@ impl App {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
-        if now.duration_since(self.last_wake_check) >= Duration::from_millis(500) {
-            self.last_wake_check = now;
-            if self.wake.check() {
-                self.suspect(Reason::Wake);
-            }
-        }
-        if let (Some(since), Some(a)) = (self.pending_tx_since, &self.active)
-            && a.phase == Phase::Attached && !self.unanswered_fired && now.duration_since(since) >= self.unanswered_after {
-                self.unanswered_fired = true;
-                self.pending_tx_since = None;
-                self.suspect(Reason::Unanswered);
-            }
         self.maybe_attempt();
         if self.disconnected_since.is_some()
             && !self.candidate.as_ref().is_some_and(|c| c.foreground)
@@ -850,14 +783,6 @@ pub async fn run(args: Args) -> i32 {
         });
     }
 
-    // Network changes.
-    {
-        let tx = tx.clone();
-        crate::watch::watch_network(move || {
-            let _ = tx.send(Ev::NetChange);
-        });
-    }
-
     let mut app = App::new(args, tx.clone(), pty_tx);
 
     if let Err(e) = term::enter_raw() {
@@ -868,7 +793,7 @@ pub async fn run(args: Args) -> i32 {
     // First connection: foreground and interactive.
     match app.spawn_conn(true) {
         Ok(c) => {
-            app.suspicion = Some(Suspicion { reason: Reason::Startup, rx_mark: 0, attempts: 0, next_attempt: None });
+            app.suspicion = Some(Suspicion { reason: Reason::Startup, attempts: 0, next_attempt: None });
             app.candidate = Some(c);
         }
         Err(e) => app.shutdown(255, false, Some(e)).await,
@@ -884,11 +809,6 @@ pub async fn run(args: Args) -> i32 {
             Ev::Pty(id, pe) => app.on_pty(id, pe).await,
             Ev::Stdin(d) => app.on_stdin(d),
             Ev::StdinClosed => app.shutdown(129, true, None).await,
-            Ev::NetChange => {
-                if app.attached_once {
-                    app.suspect(Reason::Net)
-                }
-            }
             Ev::Winch => {
                 app.ws = term::winsize();
                 for c in [&app.active, &app.candidate].into_iter().flatten() {
@@ -908,9 +828,6 @@ pub async fn run(args: Args) -> i32 {
                 app.ws = term::winsize();
                 for c in [&app.active, &app.candidate].into_iter().flatten() {
                     c.pty.resize(&app.ws);
-                }
-                if app.attached_once {
-                    app.suspect(Reason::Cont);
                 }
             }
             Ev::Usr1 => {
