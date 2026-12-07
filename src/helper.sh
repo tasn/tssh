@@ -3,7 +3,10 @@
 #   sh helper.sh release ID BACKEND SESSION
 #   sh helper.sh list BACKEND NONCE   (tab-separated: name windows attached activity)
 #   sh helper.sh pick BACKEND NONCE   (list, then "pick NONCE ID SESSION" -> prepare)
-# Exit codes: 3 = helper error. Never 255 (reserved by ssh for connection errors).
+# Exit codes: 3 = helper error, 4 = ID already in use (FRESH=2). Never 255
+# (reserved by ssh for connection errors).
+# FRESH: 0 = reconnect, 1 = first connect of an invocation (--resume, pick),
+# 2 = first connect of a new invocation, whose random ID must not be in use.
 # Keep this file free of "\r" and of lines longer than ~1000 bytes: it is uploaded
 # line by line over a tty in canonical mode.
 
@@ -66,7 +69,7 @@ kick_ghost() {
 
 # ---- agent forwarding -------------------------------------------------------
 # Every shell in the session sees SSH_AUTH_SOCK=$ALINK, a symlink we repoint to
-# a live forwarded socket. A new invocation (FRESH=1) takes the link; a reconnect
+# a live forwarded socket. A new invocation (FRESH=1/2) takes the link; a reconnect
 # of the owning invocation repoints it; others take it only if it is dead.
 
 agent_init() {
@@ -94,7 +97,7 @@ agent_take() {
   fi
   echo "$REAL_SOCK" >"$ARECS.$ID"
   owner=$(cat "$ALINK.owner" 2>/dev/null)
-  if [ "$FRESH" = 1 ] || [ "$owner" = "$ID" ] || [ ! -S "$ALINK" ]; then
+  if [ "$FRESH" != 0 ] || [ "$owner" = "$ID" ] || [ ! -S "$ALINK" ]; then
     agent_point "$REAL_SOCK" "$ID"
   fi
 }
@@ -120,18 +123,19 @@ agent_handoff() {
 
 # SESSION is either a shared, named session (tssh -s NAME: tssh-NAME) or the
 # invocation's own tssh-<ID>; either way all clients attach to the session itself.
+tmux_exists() { tmux has-session -t "=$S" 2>/dev/null; }
 tmux_ensure() {
-  tmux has-session -t "=$S" 2>/dev/null ||
-    tmux new-session -d -s "$S" || die "cannot create tmux session $S"
+  tmux_exists || tmux new-session -d -s "$S" || die "cannot create tmux session $S"
 }
 tmux_attach() { exec tmux attach-session -t "=$S"; }
 
+screen_exists() { screen -ls 2>/dev/null | grep -q "[0-9]\.$S[[:space:]]"; }
 screen_ensure() {
-  screen -ls 2>/dev/null | grep -q "[0-9]\.$S[[:space:]]" ||
-    screen -dmS "$S" || die "cannot create screen session $S"
+  screen_exists || screen -dmS "$S" || die "cannot create screen session $S"
 }
 screen_attach() { exec screen -x "$S"; }
 
+zellij_exists() { zellij list-sessions -s 2>/dev/null | grep -qx "$S"; }
 zellij_ensure() { :; }
 zellij_attach() { exec zellij attach -c "$S"; }
 
@@ -155,7 +159,7 @@ gc() {
 check_args() {
   valid_id "$ID" || die "bad connection id"
   [ -z "${NONCE+x}" ] || valid_id "$NONCE" || die "bad nonce"
-  case ${FRESH-0} in 0 | 1) ;; *) die "bad flag" ;; esac
+  case ${FRESH-0} in 0 | 1 | 2) ;; *) die "bad flag" ;; esac
   valid_name "$S" || die "bad session name"
   case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
 }
@@ -181,6 +185,14 @@ cmd_login_prepare() {
   command -v "$B" >/dev/null 2>&1 || die "$B is not installed on this server"
   agent_init
   lock
+  if [ "$FRESH" = 2 ]; then
+    # A new invocation's random ID: refuse it if another invocation has it (live
+    # pidfile) or its session exists; the client then picks another. The pidfile
+    # reserves it (this process becomes the multiplexer client).
+    p=$(cat "$DIR/$ID.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && exit 4
+    [ "$S" = "tssh-$ID" ] && "${B}_exists" && exit 4
+    echo "$$" >"$DIR/$ID.pid"
+  fi
   "${B}_ensure"
   unlock
   gc

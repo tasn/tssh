@@ -15,6 +15,10 @@ const UNANSWERED_MAX: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS_WHILE_ALIVE: u32 = 6;
 /// Exit code of `sh FILE` when FILE is missing.
 const EXIT_NOT_FOUND: i32 = 127;
+/// Helper: a new invocation's random ID is already in use on the server.
+const EXIT_ID_TAKEN: i32 = 4;
+/// Connection IDs: 3 random bytes, 6 hex digits. Collisions are detected (above).
+const ID_BYTES: usize = 3;
 
 enum Ev {
     Stdin(Vec<u8>),
@@ -81,6 +85,7 @@ pub struct App {
     /// The sessions on offer while the user is choosing, and what they typed.
     picking: Option<Vec<String>>,
     pick_input: String,
+    id_retries: u32,
     helper_path: String,
     tx: mpsc::UnboundedSender<Ev>,
     pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>,
@@ -144,13 +149,14 @@ fn expects_echo(b: &[u8]) -> bool {
 
 impl App {
     fn new(args: Args, tx: mpsc::UnboundedSender<Ev>, pty_tx: mpsc::UnboundedSender<(u64, PtyEvent)>) -> Self {
-        let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(8));
+        let conn_id = args.resume.clone().unwrap_or_else(|| rand_hex(ID_BYTES));
         let session = format!("tssh-{}", args.session.as_deref().unwrap_or(&conn_id));
         App {
             session,
             pick_pending: args.pick,
             picking: None,
             pick_input: String::new(),
+            id_retries: 0,
             ssh: std::env::var("TSSH_SSH").unwrap_or_else(|_| "ssh".into()),
             helper_path: remote::helper_path(),
             args,
@@ -184,7 +190,11 @@ impl App {
         if self.pick_pending {
             return format!("pick {} {nonce}", self.args.backend.name());
         }
-        let fresh = if self.attached_once { 0 } else { 1 };
+        let fresh = match (self.attached_once, &self.args.resume) {
+            (true, _) => 0,
+            (false, Some(_)) => 1,
+            (false, None) => 2, // new invocation: the server checks the ID is unused
+        };
         format!(
             "prepare {} {} {} {} {}",
             self.conn_id,
@@ -563,6 +573,21 @@ impl App {
 
     async fn on_candidate_failed(&mut self, c: Conn, code: i32) {
         let initial = !self.attached_once && c.foreground;
+        if initial && code == EXIT_ID_TAKEN && !self.pick_pending && self.args.resume.is_none() {
+            self.id_retries += 1;
+            if self.id_retries <= 5 {
+                self.conn_id = rand_hex(ID_BYTES);
+                if self.args.session.is_none() {
+                    self.session = format!("tssh-{}", self.conn_id);
+                }
+                crate::log(&format!("id taken; retrying as {}", self.conn_id));
+                match self.spawn_conn(true) {
+                    Ok(c) => self.candidate = Some(c),
+                    Err(e) => self.shutdown(255, false, Some(e)).await,
+                }
+                return;
+            }
+        }
         if initial {
             // First connection: behave like ssh. Its output was already shown.
             let rest = if c.shown < c.buf.len() { c.buf[c.shown..].to_vec() } else { Vec::new() };

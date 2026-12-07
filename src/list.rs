@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn parses_between_markers() {
-        let out = "motd junk\r\nTSSH-LIST n1 1000\r\ntssh-0123456789abcdef\t2\t0\t940\r\nwork\t1\t1\t1000\r\nTSSH-LIST-END n1\r\n";
+        let out = "motd junk\r\nTSSH-LIST n1 1000\r\ntssh-0a1b2c\t2\t0\t940\r\nwork\t1\t1\t1000\r\nTSSH-LIST-END n1\r\n";
         let (now, s) = parse(out, "n1").unwrap();
         assert_eq!(now, 1000);
         assert_eq!(s.len(), 2);
@@ -196,7 +196,7 @@ mod tests {
             pick: false,
             list: true,
         };
-        assert_eq!(join_command(&args, "tssh-0123456789abcdef"), "tssh --resume 0123456789abcdef -A -o 'User=a b' box");
+        assert_eq!(join_command(&args, "tssh-0a1b2c"), "tssh --resume 0a1b2c -A -o 'User=a b' box");
         assert_eq!(join_command(&args, "tssh-work"), "tssh -s work -A -o 'User=a b' box");
     }
 }

@@ -28,7 +28,7 @@ fails, e.g. a security key that isn't there after wake), the session stays
 on the server and tssh prints how to get back to it:
 
     tssh: authentication failed
-    To rejoin run: tssh --resume 0e28e1ccdae8673a -A host
+    To rejoin run: tssh --resume 0e28e1 -A host
 
 Both ends are plain ssh: tssh runs your `ssh` client, and on the server it
 is your normal sshd and login shell. Each connection is `ssh -tt host
@@ -53,18 +53,18 @@ server, as with plain tmux. To see what's there before connecting:
 
     $ tssh --list host
     SESSION                ATTACHED  WINDOWS  ACTIVE  REJOIN
-    tssh-77c1a0e4b2d95f10  yes       1        now     tssh --resume 77c1a0e4b2d95f10 host
+    tssh-77c1a0  yes       1        now     tssh --resume 77c1a0 host
     tssh-work              no        2        5m ago  tssh -s work host
-    tssh-0e28e1ccdae8673a  no        3        2h ago  tssh --resume 0e28e1ccdae8673a host
+    tssh-0e28e1  no        3        2h ago  tssh --resume 0e28e1 host
 
 Only `tssh-` sessions are listed, so your other tmux sessions stay out of
 the way. To join one back, run its REJOIN command, or let tssh ask:
 
     $ tssh --resume host
         SESSION                ATTACHED  WINDOWS  ACTIVE
-    1)  tssh-77c1a0e4b2d95f10  yes       1        now
+    1)  tssh-77c1a0  yes       1        now
     2)  tssh-work              no        2        5m ago
-    3)  tssh-0e28e1ccdae8673a  no        3        2h ago
+    3)  tssh-0e28e1  no        3        2h ago
     Resume which session? [1-3] 3
 
 The list comes over the same connection that then attaches, so you log in

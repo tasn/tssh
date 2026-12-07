@@ -209,7 +209,7 @@ fn valid_name(s: &str) -> bool {
 }
 
 pub fn valid_id(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 6 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The pass-through ssh options, in command-line order.
@@ -264,12 +264,13 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
     let (resume, pick) = match m.get_one::<String>("resume").map(String::as_str) {
         None => (None, false),
         Some("") => (None, true),
-        Some(v) if valid_id(v) => (Some(v.to_string()), false),
+        // "tssh --resume c0ffee" is a host named c0ffee, not an ID.
         Some(v) if host.is_none() => {
             host = Some(v.to_string());
             (None, true)
         }
-        Some(v) => return Err(ArgError::Other(format!("invalid --resume ID '{v}' (16 hex digits)"))),
+        Some(v) if valid_id(v) => (Some(v.to_string()), false),
+        Some(v) => return Err(ArgError::Other(format!("invalid --resume ID '{v}' (6 hex digits)"))),
     };
     let host = host.ok_or_else(|| ArgError::Other("missing host".into()))?;
     let backend = m.get_one::<String>("backend").and_then(|b| Backend::parse(b));
@@ -340,8 +341,8 @@ mod tests {
 
     #[test]
     fn resume() {
-        let a = run(&["--resume", "0123456789abcdef", "h"]);
-        assert_eq!(a.resume.as_deref(), Some("0123456789abcdef"));
+        let a = run(&["--resume", "0a1b2c", "h"]);
+        assert_eq!(a.resume.as_deref(), Some("0a1b2c"));
         assert!(!a.pick);
         let a = run(&["--resume", "h"]);
         assert!(a.pick && a.resume.is_none());

@@ -148,7 +148,7 @@ check "agent link handed back to A" "[ \"\$(cat $C/agent-tmux-tssh-main.owner)\"
 
 # 5b. Without -s, every invocation gets its own session (own windows); reconnects
 # return to it; detaching keeps it; --resume gets back to it.
-tsess() { I ls -F '#S' 2>/dev/null | grep -E '^tssh-[0-9a-f]{16}$'; }
+tsess() { I ls -F '#S' 2>/dev/null | grep -E '^tssh-[0-9a-f]{6}$'; }
 start d1 host
 wait_for '[ $(tsess | wc -l) -eq 1 ]' 5
 d1_s=$(tsess)
@@ -166,6 +166,17 @@ check "default: detached session is kept" "I has-session -t =$d1_s && [ \$(I lis
 start d3 --resume "${d1_s#tssh-}" host
 check "default: --resume reattaches to it" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 for d in d2 d3; do O send-keys -t $d C-b d; done
+
+# 5a. IDs are 6 hex digits; a new invocation's ID that is already in use (its
+# session exists, or a live process holds it) is refused, and the client retries.
+check "ids are 6 hex digits" "echo ${d1_s#tssh-} | grep -qE '^[0-9a-f]{6}$'"
+hp=$(ls "$C"/helper-*.sh | head -1)
+taken() { sh "$hp" login-prepare "$1" tmux "$2" 0a0a0a 2 </dev/null >/dev/null 2>&1; [ $? -eq 4 ]; }
+check "taken: existing session refused" "taken ${d1_s#tssh-} $d1_s"
+sleep 600 & sleeper=$!
+echo $sleeper >"$C/abcdef.pid"
+check "taken: live pidfile refused" "taken abcdef tssh-main"
+kill $sleeper; rm -f "$C/abcdef.pid"
 
 # 5c. --list shows only the sessions tssh created (tssh-<ID> and tssh-NAME), with
 # the command to rejoin each; other tmux sessions are not listed. Works with no cached helper (uploaded over stdin) and with a chatty profile.
