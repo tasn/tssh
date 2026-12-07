@@ -135,6 +135,7 @@ section, which beats the top level. Unknown keys are an error.
 
     cargo test
     tests/e2e.sh             # needs tmux, python3, script(1); no ssh server
+    tests/backends.sh        # the same core flow on tmux, screen and zellij
 
 ## License
 

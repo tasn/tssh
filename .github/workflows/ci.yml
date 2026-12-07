@@ -37,3 +37,28 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y tmux zsh
       - run: cargo build
       - run: tests/e2e.sh
+
+  backends:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [tmux, screen, zellij]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # tmux is always needed: the tests run tssh inside a throwaway tmux.
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - if: matrix.backend == 'screen'
+        run: sudo apt-get install -y screen
+      - if: matrix.backend == 'zellij'
+        run: |
+          curl -fsSL https://github.com/zellij-org/zellij/releases/latest/download/zellij-x86_64-unknown-linux-musl.tar.gz |
+            sudo tar -xz -C /usr/local/bin zellij
+          zellij --version
+      - run: cargo build
+      - run: tests/backends.sh
+        env:
+          BACKENDS: ${{ matrix.backend }}
+          REQUIRE: "1"
