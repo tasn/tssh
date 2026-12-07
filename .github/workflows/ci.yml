@@ -35,6 +35,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y tmux zsh
+      # The runner ships group/world-writable zsh function directories, so
+      # Ubuntu's global compinit stops every interactive zsh to ask about them.
+      - run: zsh -fc 'autoload -U compaudit; compaudit' | xargs -r sudo chmod g-w,o-w
       - run: cargo build
       - run: tests/e2e.sh
 
