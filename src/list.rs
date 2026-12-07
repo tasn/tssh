@@ -46,7 +46,9 @@ pub fn join_command(args: &Args, name: &str) -> String {
 }
 
 /// The session list between `TSSH-LIST <nonce>` and `TSSH-LIST-END <nonce>`,
-/// most recently active first.
+/// most recently active first. The server's output is not trusted: names are
+/// printed, sent back as a choice and put in rejoin commands, so anything but
+/// `tssh-[A-Za-z0-9_-]+` is dropped (no escape sequences, no shell syntax).
 pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
     let begin = format!("TSSH-LIST {nonce} ");
     let end = format!("TSSH-LIST-END {nonce}");
@@ -59,12 +61,13 @@ pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
             return Some((now, sessions));
         }
         let f: Vec<&str> = l.split('\t').collect();
-        if f.len() != 4 {
+        if f.len() != 4 || !f[0].strip_prefix("tssh-").is_some_and(crate::args::valid_name) {
             continue;
         }
+        let windows = if !f[1].is_empty() && f[1].bytes().all(|b| b.is_ascii_digit()) { f[1] } else { "-" };
         sessions.push(Session {
             name: f[0].to_string(),
-            windows: f[1].to_string(),
+            windows: windows.to_string(),
             attached: f[2].parse::<u32>().ok().map(|n| n > 0),
             activity: f[3].parse().ok(),
         });
@@ -172,15 +175,25 @@ mod tests {
 
     #[test]
     fn parses_between_markers() {
-        let out = "motd junk\r\nTSSH-LIST n1 1000\r\ntssh-0a1b2c\t2\t0\t940\r\nwork\t1\t1\t1000\r\nTSSH-LIST-END n1\r\n";
+        let out = "motd junk\r\nTSSH-LIST n1 1000\r\ntssh-0a1b2c\t2\t0\t940\r\ntssh-work\t1\t1\t1000\r\nTSSH-LIST-END n1\r\n";
         let (now, s) = parse(out, "n1").unwrap();
         assert_eq!(now, 1000);
         assert_eq!(s.len(), 2);
         // Most recently active first.
-        assert_eq!(s[0].name, "work");
+        assert_eq!(s[0].name, "tssh-work");
         assert_eq!(s[0].attached, Some(true));
         assert_eq!(ago(now, s[1].activity), "1m ago");
         assert!(parse("TSSH-LIST n1 1000\n", "n1").is_none());
+    }
+
+    #[test]
+    fn drops_untrusted_names() {
+        let out = "TSSH-LIST n1 1000\ntssh-ok\t3\t0\t1\nwork\t1\t0\t1\ntssh-\t1\t0\t1\n\
+                   tssh-a;rm -rf ~\t1\t0\t1\ntssh-\x1b]0;x\x07\t1\t0\t1\ntssh-w\t\x1b[2J\t0\t1\nTSSH-LIST-END n1\n";
+        let (_, s) = parse(out, "n1").unwrap();
+        let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["tssh-ok", "tssh-w"]);
+        assert_eq!(s[1].windows, "-");
     }
 
     #[test]
