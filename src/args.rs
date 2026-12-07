@@ -149,11 +149,11 @@ pub fn command() -> Command {
         .arg(
             Arg::new("resume")
                 .long("resume")
-                .value_name("ID")
+                .value_name("SESSION")
                 .num_args(0..=1)
                 .default_missing_value("")
                 .conflicts_with("session")
-                .help("reconnect as an earlier invocation (its tssh-<ID> session);\nwithout ID, choose from the server's tssh sessions"),
+                .help("rejoin a session: an invocation's ID (tssh-<ID>) or a name (tssh-NAME);\nwithout one, choose from the server's tssh sessions"),
         )
         .arg(
             Arg::new("list")
@@ -254,12 +254,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
         }
     }
     let mut host = m.get_one::<String>("host").cloned();
-    let session = m.get_one::<String>("session").cloned();
-    if let Some(s) = &session
-        && !valid_name(s)
-    {
-        return Err(ArgError::Other(format!("invalid session name '{s}' (allowed: A-Z a-z 0-9 _ -)")));
-    }
+    let mut session = m.get_one::<String>("session").cloned();
     // --resume's ID is optional, so in "tssh --resume host" clap reads the host as the ID.
     let (resume, pick) = match m.get_one::<String>("resume").map(String::as_str) {
         None => (None, false),
@@ -269,9 +264,19 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Parsed, ArgError
             host = Some(v.to_string());
             (None, true)
         }
+        // An invocation's ID: become that invocation (its agent link, its pidfile).
         Some(v) if valid_id(v) => (Some(v.to_string()), false),
-        Some(v) => return Err(ArgError::Other(format!("invalid --resume ID '{v}' (6 hex digits)"))),
+        // Any other name: its session, as with -s.
+        Some(v) => {
+            session = Some(v.to_string());
+            (None, false)
+        }
     };
+    if let Some(s) = &session
+        && !valid_name(s)
+    {
+        return Err(ArgError::Other(format!("invalid session name '{s}' (allowed: A-Z a-z 0-9 _ -)")));
+    }
     let host = host.ok_or_else(|| ArgError::Other("missing host".into()))?;
     let backend = m.get_one::<String>("backend").and_then(|b| Backend::parse(b));
     Ok(Parsed::Run(Args {
@@ -353,7 +358,12 @@ mod tests {
         assert!(a.pick);
         assert_eq!(a.ssh_opts, vec!["-A"]);
         assert!(parsed(&["--resume", "-s", "x", "h"]).is_err());
-        assert!(parsed(&["--resume", "xyz", "h"]).is_err());
+        let a = run(&["--resume", "work", "h"]);
+        assert_eq!(a.session.as_deref(), Some("work"));
+        assert!(a.resume.is_none() && !a.pick);
+        let a = run(&["--resume", "0e28e1ccdae8673a", "h"]);
+        assert_eq!(a.session.as_deref(), Some("0e28e1ccdae8673a"));
+        assert!(parsed(&["--resume", "bad name", "h"]).is_err());
     }
 
     #[test]

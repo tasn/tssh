@@ -188,7 +188,7 @@ list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
 check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *ATTACHED  *WINDOWS  *ACTIVE  *REJOIN'"
 check "list: invocation session with --resume command" "grep -q '^$d1_s .* tssh --resume ${d1_s#tssh-} host\$' $W/list.out"
-check "list: -s session with -s command" "grep -q '^tssh-main .* tssh -s main host\$' $W/list.out"
+check "list: -s session with --resume command" "grep -q '^tssh-main .* tssh --resume main host\$' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"

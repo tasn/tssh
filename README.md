@@ -44,8 +44,8 @@ exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
 
     tssh host            new session per invocation, named tssh-<id>
     tssh -s work host    attach to (or create) the shared session tssh-work
-    tssh --resume <id> host
-                         reattach to an earlier invocation's session
+    tssh --resume <id|name> host
+                         rejoin tssh-<id> or tssh-<name>
     tssh --resume host   choose one of the host's tssh sessions
 
 tssh never kills sessions. Detach (`C-b d`) and the session stays on the
@@ -54,7 +54,7 @@ server, as with plain tmux. To see what's there before connecting:
     $ tssh --list host
     SESSION                ATTACHED  WINDOWS  ACTIVE  REJOIN
     tssh-77c1a0  yes       1        now     tssh --resume 77c1a0 host
-    tssh-work              no        2        5m ago  tssh -s work host
+    tssh-work              no        2        5m ago  tssh --resume work host
     tssh-0e28e1  no        3        2h ago  tssh --resume 0e28e1 host
 
 Only `tssh-` sessions are listed, so your other tmux sessions stay out of
@@ -78,7 +78,7 @@ on the server:
 
     tmux rename-session -t work tssh-work
 
-It then shows up in `--list`, and `tssh -s work host` joins it.
+It then shows up in `--list`, and `tssh --resume work host` joins it.
 
 ## Agent forwarding
 
