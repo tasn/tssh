@@ -68,8 +68,9 @@ pub fn spawn<T: Copy + Send + 'static>(
     let (master, slave) = unsafe {
         let mut m: libc::c_int = -1;
         let mut s: libc::c_int = -1;
-        let ws = *ws;
-        if libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &ws) != 0 {
+        // A mutable copy: macOS declares the winsize argument *mut, Linux *const.
+        let mut ws = *ws;
+        if libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut ws) != 0 {
             return Err(io::Error::last_os_error());
         }
         (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s))
