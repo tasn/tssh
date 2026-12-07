@@ -60,6 +60,8 @@ run() {
   fi
   echo "== $B"
   export TSSH_LOG="$W/$B.log"
+  # The outer tmux hands clients the environment it started with: update it.
+  O set-environment -g TSSH_LOG "$TSSH_LOG" 2>/dev/null
   bopt="-b $B " # in rejoin commands, unless it's the default
   [ "$B" = tmux ] && bopt=
 
