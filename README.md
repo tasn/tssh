@@ -140,35 +140,22 @@ section, which beats the top level. Unknown keys are an error.
 
 ## Compared to
 
-**mosh** runs its own protocol over UDP, so it needs `mosh-server`
-installed on the server and UDP ports (60000-61000) open. In return it
-survives network changes without reconnecting, and it echoes your typing
-locally, which feels much better on a slow link. But it keeps the screen
-state itself, so your terminal's scrollback doesn't work. There's no
-agent forwarding, and you can't reattach to a mosh session from another
-machine. tssh needs nothing on the server but `sh` and tmux. Scrollback
-and `-A` work as with ssh, and the session is a normal tmux session you
-can rejoin from anywhere. What it doesn't have is mosh's local echo, and
-it takes ssh's keepalive (6-8 seconds) to notice a dead link.
+mosh needs mosh-server on the server and UDP ports 60000-61000 open. It
+roams without reconnecting and echoes your typing locally, so it feels
+better on a bad link. It keeps the screen itself, so terminal scrollback
+doesn't work, there's no agent forwarding, and you can't pick a session up
+from another machine. tssh needs sh and tmux on the server. Scrollback and
+`-A` work, and the session is plain tmux. There's no local echo, and a dead
+link takes 6-8 seconds to notice.
 
-**Eternal Terminal** (`et`) keeps a TCP session alive across reconnects,
-with an `etserver` daemon that has to be installed and running on the
-server, listening on its own port (2022 by default). tssh has no daemon and
-no extra port: everything goes over your normal ssh, with your
-`~/.ssh/config`, ProxyJump and keys. It supports port forwarding, which tssh
-doesn't.
+Eternal Terminal needs etserver running on the server, on its own port
+(2022 by default). tssh goes over your normal ssh and ssh config: no
+daemon, no extra port. et can forward ports, tssh can't.
 
-**autossh** restarts ssh when it dies. It was built to keep tunnels up.
-`autossh -t host tmux attach` gets you back into tmux, but tssh adds what
-that misses: shells in the session keep a working agent after a reconnect
-(with plain ssh their `SSH_AUTH_SOCK` points at a socket that died with
-the old connection), each invocation gets its own session, `--list` and
-`-s` show what's there and rejoin it, and the server side runs your real
-login shell.
-
-**ssh and tmux by hand** (`ssh -t host tmux new -A -s main`) is what tssh
-automates: reconnecting when the link drops, the agent in old panes, and
-finding your sessions again afterwards.
+autossh restarts ssh when it exits, mostly to keep tunnels up.
+`autossh -t host tmux attach` puts you back in tmux, but shells in the
+session keep a dead `SSH_AUTH_SOCK`, you track session names yourself, and
+tmux starts from a non-login shell.
 
 ## License
 
