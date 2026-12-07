@@ -95,6 +95,10 @@ pub struct App {
     batch_auth_failed: bool,
     last_error: String,
     input_queue: Vec<u8>,
+    /// Attached, but the multiplexer hasn't drawn yet: keep queueing input. Until it
+    /// has set the tty to raw, keys would hit a cooked tty (a Ctrl-C there would
+    /// interrupt the helper). Multiplexers go raw before their first output.
+    hold_input: bool,
     ws: libc::winsize,
     last_status: Option<Instant>,
 }
@@ -150,6 +154,7 @@ impl App {
             batch_auth_failed: false,
             last_error: String::new(),
             input_queue: Vec::new(),
+            hold_input: false,
             ws: term::winsize(),
             last_status: None,
         }
@@ -323,6 +328,9 @@ impl App {
             match a.phase {
                 Phase::Attached => {
                     term::write_out(&data);
+                    if self.hold_input && !data.is_empty() {
+                        self.flush_input();
+                    }
                 }
                 Phase::Attaching => {
                     a.buf.extend_from_slice(&data);
@@ -339,9 +347,9 @@ impl App {
                         self.disconnected_since = None;
                         self.last_status = None;
                         term::write_out(&rest);
-                        let q = std::mem::take(&mut self.input_queue);
-                        if !q.is_empty() {
-                            self.active.as_ref().unwrap().pty.write(&q);
+                        self.hold_input = true;
+                        if !rest.is_empty() {
+                            self.flush_input();
                         }
                         crate::log("attached");
                     }
@@ -569,6 +577,17 @@ impl App {
         self.maybe_attempt();
     }
 
+    /// The multiplexer has drawn: send what was typed during the reconnect.
+    fn flush_input(&mut self) {
+        self.hold_input = false;
+        let q = std::mem::take(&mut self.input_queue);
+        if let Some(a) = &self.active
+            && !q.is_empty()
+        {
+            a.pty.write(&q);
+        }
+    }
+
     fn on_stdin(&mut self, data: Vec<u8>) {
         if self.picking.is_some() {
             self.on_pick_input(&data);
@@ -580,7 +599,7 @@ impl App {
                 return;
             }
         match &self.active {
-            Some(a) if a.phase == Phase::Attached => {
+            Some(a) if a.phase == Phase::Attached && !self.hold_input => {
                 a.pty.write(&data);
             }
             Some(_) => self.input_queue.extend_from_slice(&data),
