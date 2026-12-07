@@ -1,6 +1,5 @@
 mod app;
 mod args;
-mod completions;
 mod config;
 mod list;
 mod pty;
@@ -24,25 +23,15 @@ pub fn log(msg: &str) {
 fn main() {
     let parsed = match args::parse(std::env::args().skip(1)) {
         Ok(p) => p,
+        Err(args::ArgError::Clap(e)) => e.exit(),
         Err(e) => {
-            eprintln!("tssh: {e}\n\n{}", args::USAGE);
+            eprintln!("tssh: {e}");
             std::process::exit(2);
         }
     };
     let args = match parsed {
-        args::Parsed::Help => {
-            println!("{}", args::USAGE);
-            return;
-        }
-        args::Parsed::Version => {
-            println!("tssh {}", env!("CARGO_PKG_VERSION"));
-            return;
-        }
         args::Parsed::Completions(shell) => {
-            print!("{}", match shell {
-                args::Shell::Zsh => completions::ZSH,
-                args::Shell::Bash => completions::BASH,
-            });
+            clap_complete::generate(shell, &mut args::command(), "tssh", &mut std::io::stdout());
             return;
         }
         args::Parsed::Run(a) => a,

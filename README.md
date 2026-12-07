@@ -103,7 +103,8 @@ the other checks still trigger reconnects.
 ## Completion
 
     source <(tssh --completions zsh)     # ~/.zshrc, after compinit
-    source <(tssh --completions bash)    # ~/.bashrc, needs bash-completion
+    source <(tssh --completions bash)    # ~/.bashrc
+    tssh --completions fish | source     # fish
 
 ## Options
 
@@ -111,7 +112,7 @@ the other checks still trigger reconnects.
     -b, --backend NAME     tmux (default), screen, zellij; see Config
         --resume [ID]      reattach as an earlier invocation; no ID: choose
         --list             list tssh sessions on the host
-        --completions SH   print completion script (zsh, bash)
+        --completions SH   print completion script (bash, zsh, fish, ...)
 
 Everything else goes to ssh. Because tssh takes `-s` and `-b`, ssh's own
 `-s` and `-b` are not available (use `-o BindAddress=...` for `-b`).
@@ -147,4 +148,3 @@ section, which beats the top level. Unknown keys are an error.
 
     cargo test
     tests/e2e.sh             # needs tmux, python3, script(1); no ssh server
-    tests/bash-completion.sh
