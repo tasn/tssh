@@ -50,6 +50,23 @@ pub struct Args {
     pub list: bool,
 }
 
+impl Args {
+    /// Whether any of the ssh options `letters` (e.g. "LRD") was given.
+    pub fn has_ssh_opt(&self, letters: &str) -> bool {
+        let mut it = self.ssh_opts.iter();
+        while let Some(o) = it.next() {
+            let Some(c) = o.strip_prefix('-').and_then(|r| r.chars().next()) else { continue };
+            if letters.contains(c) {
+                return true;
+            }
+            if SSH_WITH_ARG.iter().any(|&(l, ..)| l == c) {
+                it.next(); // its value
+            }
+        }
+        false
+    }
+}
+
 pub enum Parsed {
     Run(Args),
     Completions(Shell),
@@ -75,18 +92,21 @@ impl fmt::Display for ArgError {
 const SSH_WITH_ARG: &[(char, &str, ValueHint, &str)] = &[
     ('B', "bind_interface", ValueHint::Other, "bind to this interface"),
     ('c', "cipher_spec", ValueHint::Other, "ciphers"),
+    ('D', "port", ValueHint::Other, "dynamic (SOCKS) port forwarding"),
     ('E', "log_file", ValueHint::FilePath, "append debug logs to this file"),
     ('e', "escape_char", ValueHint::Other, "escape character"),
     ('F', "configfile", ValueHint::FilePath, "ssh config file"),
     ('I', "pkcs11", ValueHint::FilePath, "PKCS#11 library"),
     ('i', "identity_file", ValueHint::FilePath, "identity (private key) file"),
     ('J', "destination", ValueHint::Hostname, "jump host(s)"),
+    ('L', "forward", ValueHint::Other, "local port forwarding, e.g. -L 8080:localhost:80"),
     ('l', "login_name", ValueHint::Username, "user to log in as"),
     ('m', "mac_spec", ValueHint::Other, "MAC algorithms"),
     ('o', "option", ValueHint::Other, "ssh_config option, e.g. -o User=me"),
     ('P', "tag", ValueHint::Other, "tag for Match tagged"),
     ('p', "port", ValueHint::Other, "port"),
     ('Q', "query_option", ValueHint::Other, "query supported algorithms"),
+    ('R', "forward", ValueHint::Other, "remote port forwarding, e.g. -R 8080:localhost:80"),
     ('S', "ctl_path", ValueHint::FilePath, "control socket path"),
     ('w', "local_tun", ValueHint::Other, "tunnel device forwarding"),
 ];
@@ -112,12 +132,13 @@ const SSH_FLAGS: &[(char, &str)] = &[
 ];
 
 /// ssh options refused: they don't make sense with a reconnecting proxy.
-const REJECTED_WITH_ARG: &str = "LRDWO";
+const REJECTED_WITH_ARG: &str = "WO";
 const REJECTED_FLAGS: &str = "NfM";
 
 const AFTER_HELP: &str = "\
 Other ssh options are passed to ssh as is (-A, -J, -p, -i, -o, -F, -l, ...).
-Port forwarding (-L/-R/-D/-W) and -N/-f/-O/-M are not supported.
+Port forwards (-L/-R/-D) come back with every reconnect; connections through them
+don't survive one. -W, -N, -f, -O and -M are not supported.
 The default backend can be set in ~/.config/tssh/config.toml (top level or [host.NAME]).
 A dead connection is noticed by ssh's keepalive (6-8s). To end one sooner, type
 <return>~. (return, ~, .): ssh exits and tssh reconnects. SIGUSR1 also forces one.";
@@ -342,9 +363,18 @@ mod tests {
     }
 
     #[test]
+    fn forwards() {
+        let a = run(&["-L", "8080:localhost:80", "-o", "-R", "-D1080", "h"]);
+        assert_eq!(a.ssh_opts, ["-L", "8080:localhost:80", "-o", "-R", "-D", "1080"]);
+        assert!(a.has_ssh_opt("LRD") && a.has_ssh_opt("D"));
+        assert!(!a.has_ssh_opt("R")); // "-R" here is -o's value
+        assert!(!run(&["-v", "-o", "-L", "h"]).has_ssh_opt("LRD"));
+    }
+
+    #[test]
     fn errors() {
         let e = |v: &[&str]| parsed(v).is_err();
-        assert!(e(&["-L", "1:a:2", "h"]));
+        assert!(e(&["-W", "a:2", "h"]));
         assert!(e(&["-N", "h"]));
         assert!(e(&["h", "ls"]));
         assert!(e(&["h", "-s", "bad name"]));

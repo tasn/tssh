@@ -87,6 +87,23 @@ kill -USR1 "$A_PID"
 check "SIGUSR1 reconnects" "wait_for 'grep -q \"switching to conn [0-9]* (Some(Manual))\" $TSSH_LOG' 4"
 O send-keys -t a C-c
 
+# 4b. Port forwards go to ssh on every connection. A lost link with -R first
+# closes the dead connection on the server (free-ports, without the forwards),
+# then reconnects. SIGUSR1 with forwards drops the active connection first.
+: >"$TSSH_LOG"
+: >"$FAKE_SSH_LOG"
+start f -L 18080:localhost:1 -R 18081:localhost:1 host -s fwd
+check "forwards: passed to ssh" "wait_for 'grep -q \" -L 18080:localhost:1 -R 18081:localhost:1 .* host .*prepare\" $FAKE_SSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 5"
+F_PID=$(pgrep -n -x tssh)
+: >"$TSSH_LOG"
+kill -9 -"$(relay_pid tssh-fwd)"
+check "forwards: lost link frees the old connection's ports, then reconnects" "wait_for 'grep -q \"old connection closed\" $TSSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 6"
+check "forwards: free-ports runs without the forwards" "grep -q 'ClearAllForwardings=yes .* free-ports [0-9a-f]*\$' $FAKE_SSH_LOG"
+: >"$TSSH_LOG"
+kill -USR1 "$F_PID"
+check "forwards: SIGUSR1 closes the active connection, then reconnects" "wait_for 'grep -q \"closing the active connection\" $TSSH_LOG && grep -q \"^.* attached\$\" $TSSH_LOG' 6"
+O kill-session -t f
+
 # 5. -s main is tmux session tssh-main. A second invocation with the same -s name joins the same session as a second
 # client, and owns the agent; A's reconnect doesn't steal it.
 start b -A host -s main

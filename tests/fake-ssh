@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     -A) agent=1; shift ;;
     -T) notty=1; shift ;;
-    -o|-p|-i|-J|-l|-F) shift 2 ;;
+    -o|-p|-i|-J|-l|-F|-L|-R|-D) shift 2 ;;
     -*) shift ;;
     *) break ;;
   esac

@@ -16,6 +16,8 @@ const MAX_ATTEMPTS_WHILE_ALIVE: u32 = 6;
 const EXIT_NOT_FOUND: i32 = 127;
 /// Helper: a new invocation's random ID is already in use on the server.
 const EXIT_ID_TAKEN: i32 = 4;
+/// Helper `free-ports`: done, connect for real now.
+const EXIT_PORTS_FREED: i32 = 5;
 /// Connection IDs: 3 random bytes, 6 hex digits. Collisions are detected (above).
 const ID_BYTES: usize = 3;
 
@@ -99,6 +101,9 @@ pub struct App {
     /// has set the tty to raw, keys would hit a cooked tty (a Ctrl-C there would
     /// interrupt the helper). Multiplexers go raw before their first output.
     hold_input: bool,
+    /// The link died with -R forwards: the server may still hold their ports for the
+    /// dead connection, so the next connection first asks the helper to close it.
+    free_ports: bool,
     ws: libc::winsize,
     last_status: Option<Instant>,
 }
@@ -155,6 +160,7 @@ impl App {
             last_error: String::new(),
             input_queue: Vec::new(),
             hold_input: false,
+            free_ports: false,
             ws: term::winsize(),
             last_status: None,
         }
@@ -163,6 +169,9 @@ impl App {
     // ---- ssh command lines --------------------------------------------------
 
     fn prepare_args(&self, nonce: &str) -> String {
+        if self.free_ports {
+            return format!("free-ports {}", self.conn_id);
+        }
         if self.pick_pending {
             return format!("pick {} {nonce}", self.args.backend.name());
         }
@@ -193,6 +202,9 @@ impl App {
         o("ControlPath=none");
         if background {
             o("BatchMode=yes"); // first value wins in ssh: this beats the user's options
+        }
+        if self.free_ports {
+            o("ClearAllForwardings=yes"); // the ports are what this connection frees
         }
         v.extend(self.args.ssh_opts.iter().cloned());
         let mut o = |s: &str| {
@@ -244,6 +256,19 @@ impl App {
             }
         }
         self.maybe_attempt();
+    }
+
+    /// SIGUSR1. Normally the active connection stays up until a new one is ready, but
+    /// with port forwards the new one couldn't take the ports while the active holds
+    /// them: then drop the active first, as <return>~. would.
+    fn force_reconnect(&mut self) {
+        match &mut self.active {
+            Some(a) if self.args.has_ssh_opt("LRD") => {
+                crate::log("forced reconnect with forwards: closing the active connection");
+                a.pty.kill();
+            }
+            _ => self.suspect(Reason::Manual),
+        }
     }
 
     fn maybe_attempt(&mut self) {
@@ -510,6 +535,7 @@ impl App {
             }
             if code == 255 || a.phase == Phase::Attaching {
                 // Connection lost (or killed).
+                self.free_ports = self.args.has_ssh_opt("R");
                 self.enter_disconnected();
                 self.suspect(Reason::Dead);
                 return;
@@ -542,6 +568,15 @@ impl App {
             let rest = if c.shown < c.buf.len() { c.buf[c.shown..].to_vec() } else { Vec::new() };
             term::write_out(&rest);
             self.shutdown(code, false, None).await;
+        }
+        if code == EXIT_PORTS_FREED && self.free_ports {
+            crate::log("old connection closed; reconnecting");
+            self.free_ports = false;
+            if let Some(s) = &mut self.suspicion {
+                s.next_attempt = Some(Instant::now());
+            }
+            self.maybe_attempt();
+            return;
         }
         if code == EXIT_NOT_FOUND && self.helper_ok {
             crate::log("helper cache missing; will bootstrap");
@@ -707,15 +742,9 @@ impl App {
             self.args.backend.name(),
             self.session
         );
-        let mut argv: Vec<String> = vec![
-            "-T".into(),
-            "-o".into(),
-            "ControlMaster=no".into(),
-            "-o".into(),
-            "ControlPath=none".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-        ];
+        let mut argv: Vec<String> = vec!["-T".into()];
+        argv.extend(remote::base_ssh_opts());
+        argv.extend(["-o".into(), "BatchMode=yes".into()]);
         argv.extend(self.args.ssh_opts.iter().filter(|o| *o != "-A").cloned());
         argv.extend(["-o".into(), "ConnectTimeout=2".into(), self.args.host.clone(), remote]);
         let child = tokio::process::Command::new(&self.ssh)
@@ -849,11 +878,8 @@ pub async fn run(args: Args) -> i32 {
                     c.pty.resize(&app.ws);
                 }
             }
-            Ev::Usr1 => {
-                if app.attached_once {
-                    app.suspect(Reason::Manual)
-                }
-            }
+            Ev::Usr1 if app.attached_once => app.force_reconnect(),
+            Ev::Usr1 => {}
             Ev::Quit(-2) => {
                 let msg = std::mem::take(&mut app.last_error);
                 app.shutdown(1, false, (!msg.is_empty()).then_some(msg)).await

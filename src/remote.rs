@@ -88,8 +88,13 @@ pub fn upload_payload() -> String {
 
 /// Base ssh options for every connection: never ride a ControlMaster, which may be
 /// dead. ssh uses the first value it sees for an option, so these can't be overridden.
+/// For the side connections (--list, release): no multiplexing, and none of the
+/// user's port forwards, which the session's connection holds.
 pub fn base_ssh_opts() -> Vec<String> {
-    ["-o", "ControlMaster=no", "-o", "ControlPath=none"].iter().map(|s| s.to_string()).collect()
+    ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 #[cfg(test)]

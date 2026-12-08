@@ -1,9 +1,11 @@
 # tssh server helper (POSIX sh). Cached at ~/.cache/tssh/helper-<hash>.sh and run as:
 #   sh helper.sh prepare ID BACKEND SESSION NONCE FRESH   (stdin/stdout: the ssh pty)
 #   sh helper.sh release ID BACKEND SESSION
+#   sh helper.sh free-ports ID   (close ID's previous ssh connection; exits 5)
 #   sh helper.sh list BACKEND NONCE   (tab-separated: name windows attached activity)
 #   sh helper.sh pick BACKEND NONCE   (list, then "pick NONCE ID SESSION" -> prepare)
-# Exit codes: 3 = helper error, 4 = ID already in use (FRESH=2). Never 255
+# Exit codes: 3 = helper error, 4 = ID already in use (FRESH=2), 5 = free-ports
+# done. Never 255
 # (reserved by ssh for connection errors).
 # FRESH: 0 = reconnect, 1 = first connect after choosing a session (pick),
 # 2 = first connect of a new invocation, whose random ID must not be in use.
@@ -305,12 +307,39 @@ cmd_login_pick() {
   done
 }
 
+# The client lost its link and has -R forwards. sshd keeps the dead connection,
+# and the ports it listens on, until it notices (sshd's ClientAliveInterval,
+# often never), so a new connection's -R would fail: close the old one first. It
+# is the parent of ID's multiplexer client.
+cmd_free_ports() {
+  [ $# -eq 1 ] || die "usage: free-ports ID"
+  ID=$1
+  valid_id "$ID" || die "bad connection id"
+  pid=$(cat "$DIR/$ID.pid" 2>/dev/null) || exit 5
+  case $pid in '' | *[!0-9]*) exit 5 ;; esac
+  is_mux "$pid" || exit 5
+  ppid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
+  case $ppid in '' | *[!0-9]* | 1) exit 5 ;; esac
+  case $(ps -p "$ppid" -o comm= 2>/dev/null) in
+  *sshd*)
+    kill -TERM "$ppid" 2>/dev/null
+    i=0
+    while [ "$i" -lt 20 ] && kill -0 "$ppid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    ;;
+  esac
+  exit 5
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
 prepare) cmd_prepare "$@" ;;
 login-prepare) cmd_login_prepare "$@" ;;
 release) cmd_release "$@" ;;
+free-ports) cmd_free_ports "$@" ;;
 list) cmd_list "$@" ;;
 login-list) cmd_login_list "$@" ;;
 pick) cmd_pick "$@" ;;
