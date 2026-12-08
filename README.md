@@ -149,11 +149,11 @@ section, which beats the top level. Unknown keys are an error.
 
 mosh needs mosh-server on the server and UDP ports 60000-61000 open. It
 roams without reconnecting and echoes your typing locally, so it feels
-better on a bad link. It keeps the screen itself, so terminal scrollback
-doesn't work, there's no agent forwarding, and you can't pick a session up
-from another machine. tssh needs sh and tmux on the server. Scrollback and
-`-A` work, and the session is plain tmux. There's no local echo, and a dead
-link takes 6-8 seconds to notice.
+better on a bad link. There's no agent forwarding, and you can't pick a
+session up from another machine. tssh needs sh and tmux on the server. `-A`
+works, and the session is plain tmux, so you can attach to it from anywhere.
+There's no local echo, and a dead link takes 6-8 seconds to notice. Neither
+gives you your terminal's own scrollback: you scroll in tmux instead.
 
 Eternal Terminal needs etserver running on the server, on its own port
 (2022 by default). tssh goes over your normal ssh and ssh config: no
