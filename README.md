@@ -10,7 +10,9 @@ Reasons for existing:
 ssh into a tmux session that survives network changes, dropped connections
 and laptop sleep.
 
-    tssh myhost
+```text
+tssh myhost
+```
 
 tssh runs your normal `ssh`, so `~/.ssh/config`, ProxyJump, keys, the agent
 and known_hosts work as usual. The server needs `sh` and tmux (or screen, or
@@ -35,8 +37,10 @@ tssh keeps retrying. Ctrl-C quits. Whenever tssh exits (you detach, it
 gives up, or the login fails, e.g. a security key that isn't there after
 wake), the session stays on the server and tssh prints how to get back:
 
-    tssh: authentication failed
-    To rejoin run: tssh -s 0e28e1 -A host
+```text
+tssh: authentication failed
+To rejoin run: tssh -s 0e28e1 -A host
+```
 
 Both ends are plain ssh: tssh runs your `ssh` client, and on the server it
 is your normal sshd and login shell. Each connection is `ssh -tt host
@@ -51,29 +55,35 @@ exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
 
 ## Sessions
 
-    tssh host            new session per invocation, named tssh-<id>
-    tssh -s work host    join tssh-work, creating it if needed
-    tssh -s 0e28e1 host  rejoin an earlier invocation's session
-    tssh -s host         choose one of the host's tssh sessions
+```text
+tssh host            new session per invocation, named tssh-<id>
+tssh -s work host    join tssh-work, creating it if needed
+tssh -s 0e28e1 host  rejoin an earlier invocation's session
+tssh -s host         choose one of the host's tssh sessions
+```
 
 tssh never kills sessions. Detach (`C-b d`) and the session stays on the
 server, as with plain tmux. To see what's there before connecting:
 
-    $ tssh --list host
-    SESSION      ATTACHED  WINDOWS  ACTIVE  REJOIN
-    tssh-77c1a0  yes       1        now     tssh -s 77c1a0 host
-    tssh-work    no        2        5m ago  tssh -s work host
-    tssh-0e28e1  no        3        2h ago  tssh -s 0e28e1 host
+```text
+$ tssh --list host
+SESSION      ATTACHED  WINDOWS  ACTIVE  REJOIN
+tssh-77c1a0  yes       1        now     tssh -s 77c1a0 host
+tssh-work    no        2        5m ago  tssh -s work host
+tssh-0e28e1  no        3        2h ago  tssh -s 0e28e1 host
+```
 
 Only `tssh-` sessions are listed, so your other tmux sessions stay out of
 the way. To join one back, run its REJOIN command, or let tssh ask:
 
-    $ tssh -s host
-        SESSION      ATTACHED  WINDOWS  ACTIVE
-    1)  tssh-77c1a0  yes       1        now
-    2)  tssh-work    no        2        5m ago
-    3)  tssh-0e28e1  no        3        2h ago
-    Resume which session? [1-3] 3
+```text
+$ tssh -s host
+    SESSION      ATTACHED  WINDOWS  ACTIVE
+1)  tssh-77c1a0  yes       1        now
+2)  tssh-work    no        2        5m ago
+3)  tssh-0e28e1  no        3        2h ago
+Resume which session? [1-3] 3
+```
 
 The list comes over the same connection that then attaches, so you log in
 once.
@@ -89,38 +99,61 @@ a symlink that tssh points at the live forwarded agent after each reconnect.
 If several machines are attached to one session, the most recent one's
 agent is used.
 
+## Port forwarding
+
+`-L`, `-R` and `-D` work as in ssh, and are set up again on every reconnect.
+Connections through a forward don't survive a reconnect: whatever uses one
+sees it close and has to connect again.
+
+After a lost link the server may still hold the `-R` ports for the dead
+connection, since sshd only notices one if `ClientAliveInterval` is set. So
+before reconnecting with `-R`, tssh closes that connection on the server,
+which costs one extra ssh connection.
+
+SIGUSR1 normally keeps the old connection until the new one is ready. With
+forwards it closes the old one first, as `<return>~.` does, since the new
+one couldn't take ports the old one still holds.
+
 ## Install
 
-    cargo build --release
-    cp target/release/tssh ~/.local/bin/
+```sh
+cargo build --release
+cp target/release/tssh ~/.local/bin/
+```
 
 Linux and macOS.
 
 ## Completion
 
-    source <(tssh --completions zsh)     # ~/.zshrc, after compinit
-    source <(tssh --completions bash)    # ~/.bashrc
-    tssh --completions fish | source     # fish
+```sh
+source <(tssh --completions zsh)     # ~/.zshrc, after compinit
+source <(tssh --completions bash)    # ~/.bashrc
+tssh --completions fish | source     # fish
+```
 
 ## Options
 
-    -s, --session [NAME]   join or create tssh-NAME [A-Za-z0-9_-]; no NAME: choose
-    -b, --backend NAME     tmux (default), screen, zellij; see Config
-        --list             list tssh sessions on the host
-        --completions SH   print completion script (bash, zsh, fish, ...)
+```text
+-s, --session [NAME]   join or create tssh-NAME [A-Za-z0-9_-]; no NAME: choose
+-b, --backend NAME     tmux (default), screen, zellij; see Config
+    --list             list tssh sessions on the host
+    --completions SH   print completion script (bash, zsh, fish, ...)
+```
 
 Everything else goes to ssh. Because tssh takes `-s` and `-b`, ssh's own
 `-s` and `-b` are not available (use `-o BindAddress=...` for `-b`).
-`-L -R -D -W -N -f -O -M` are rejected.
+`-W -N -f -O -M` are rejected.
 
 ## Config
 
 `~/.config/tssh/config.toml` (or `$XDG_CONFIG_HOME/tssh/config.toml`):
 
-    backend = "zellij"
+```toml
+backend = "zellij"
 
-    [host.office333]
-    backend = "tmux"
+[host.office333]
+backend = "tmux"
+```
 
 `backend` is the default for `-b`. A `[host.NAME]` section matches the
 host as you type it, or the part after `user@`. `-b` beats the host
@@ -128,8 +161,6 @@ section, which beats the top level. Unknown keys are an error.
 
 ## Limits
 
-- Port forwarding is not supported. Old and new connections overlap during
-  a switch, so a forward would fail to bind or vanish.
 - Keystrokes typed into a link that then dies may be lost. They are not
   replayed, since tssh can't know whether the server got them.
 - The server side runs your login shell, so your rc files are read on every
@@ -137,13 +168,17 @@ section, which beats the top level. Unknown keys are an error.
 
 ## Debugging
 
-    TSSH_LOG=/tmp/tssh.log tssh host
+```sh
+TSSH_LOG=/tmp/tssh.log tssh host
+```
 
 ## Tests
 
-    cargo test
-    tests/e2e.sh             # needs tmux, python3, script(1); no ssh server
-    tests/backends.sh        # the same core flow on tmux, screen and zellij
+```sh
+cargo test
+tests/e2e.sh             # needs tmux, python3, script(1); no ssh server
+tests/backends.sh        # the same core flow on tmux, screen and zellij
+```
 
 ## Compared to
 
@@ -157,7 +192,7 @@ gives you your terminal's own scrollback: you scroll in tmux instead.
 
 Eternal Terminal needs etserver running on the server, on its own port
 (2022 by default). tssh goes over your normal ssh and ssh config: no
-daemon, no extra port. et can forward ports, tssh can't.
+daemon, no extra port.
 
 autossh restarts ssh when it exits, mostly to keep tunnels up.
 `autossh -t host tmux attach` puts you back in tmux, but shells in the
