@@ -150,7 +150,7 @@ zellij_attach() { exec zellij attach -c "$S"; }
 gc() {
   for f in "$DIR"/*.pid; do
     [ -f "$f" ] || continue
-    read_pid "$f" && kill -0 "$pid" 2>/dev/null || rm -f "$f"
+    if ! read_pid "$f" || ! kill -0 "$pid" 2>/dev/null; then rm -f "$f"; fi
   done
   for f in "$DIR"/agentrec-*; do
     [ -f "$f" ] || continue
@@ -263,7 +263,7 @@ pick() {
 # often never), so a new connection's -R would fail: close the old one first. It
 # is the parent of ID's multiplexer client.
 free_ports() {
-  read_pid "$DIR/$ID.pid" && is_mux "$pid" || exit 5
+  if ! read_pid "$DIR/$ID.pid" || ! is_mux "$pid"; then exit 5; fi
   ppid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
   case $ppid in '' | *[!0-9]* | 1) exit 5 ;; esac
   case $(ps -p "$ppid" -o comm= 2>/dev/null) in

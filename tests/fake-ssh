@@ -3,7 +3,8 @@
 # Honours -A by starting a throwaway unix socket as a fake forwarded agent.
 # FAKE_SSH_FAIL=1 (env) makes it exit 255 like an unreachable host.
 log=${FAKE_SSH_LOG:-/dev/null}
-echo "fake-ssh $*" >>"$log"
+# printf, not echo: dash's echo would turn the "\n" in the bootstrap into a newline.
+printf '%s\n' "fake-ssh $*" >>"$log"
 [ -n "${FAKE_SSH_FAIL_FILE:-}" ] && [ -f "$FAKE_SSH_FAIL_FILE" ] && { echo "ssh: connect to host x: Network is unreachable" >&2; exit 255; }
 # FAKE_SSH_DENY_BATCH_FILE: if it exists, BatchMode connections fail auth and
 # interactive ones ask for a password (any non-empty answer works).
