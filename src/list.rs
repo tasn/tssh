@@ -45,11 +45,12 @@ pub fn join_command(args: &Args, name: &str) -> String {
     v.join(" ")
 }
 
-/// The session list between `TSSH-LIST <nonce>` and `TSSH-LIST-END <nonce>`,
-/// most recently active first. The server's output is not trusted: names are
+/// The session list between `TSSH-LIST <nonce>` and `TSSH-LIST-END <nonce>`, as
+/// the backend's own list command printed it, most recently active first. Only
+/// tssh's sessions are kept. The server's output is not trusted: names are
 /// printed, sent back as a choice and put in rejoin commands, so anything but
 /// `tssh-[A-Za-z0-9_-]+` is dropped (no escape sequences, no shell syntax).
-pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
+pub fn parse(out: &str, nonce: &str, backend: Backend) -> Option<(u64, Vec<Session>)> {
     let begin = format!("TSSH-LIST {nonce} ");
     let end = format!("TSSH-LIST-END {nonce}");
     let mut lines = out.lines().map(|l| l.trim_end_matches('\r'));
@@ -60,19 +61,42 @@ pub fn parse(out: &str, nonce: &str) -> Option<(u64, Vec<Session>)> {
             sessions.sort_by_key(|s: &Session| std::cmp::Reverse(s.activity));
             return Some((now, sessions));
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if f.len() != 4 || !f[0].strip_prefix("tssh-").is_some_and(crate::args::valid_name) {
-            continue;
+        if let Some(s) = parse_line(l, backend)
+            && s.name.strip_prefix("tssh-").is_some_and(crate::args::valid_name)
+        {
+            sessions.push(s);
         }
-        let windows = if !f[1].is_empty() && f[1].bytes().all(|b| b.is_ascii_digit()) { f[1] } else { "-" };
-        sessions.push(Session {
-            name: f[0].to_string(),
-            windows: windows.to_string(),
-            attached: f[2].parse::<u32>().ok().map(|n| n > 0),
-            activity: f[3].parse().ok(),
-        });
     }
     None
+}
+
+/// One line of the backend's session list.
+fn parse_line(l: &str, backend: Backend) -> Option<Session> {
+    let session = |name: &str| Session { name: name.to_string(), windows: "-".into(), attached: None, activity: None };
+    match backend {
+        // "WINDOWS ATTACHED ACTIVITY NAME" (our -F format; the name last, as it may hold spaces).
+        Backend::Tmux => {
+            let mut f = l.splitn(4, ' ');
+            let (w, a, act, name) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let digits = !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+            Some(Session {
+                windows: if digits { w } else { "-" }.to_string(),
+                attached: a.parse::<u32>().ok().map(|n| n > 0),
+                activity: act.parse().ok(),
+                ..session(name)
+            })
+        }
+        // "\t1234.NAME\t(date)\t(Detached)": headers and footers have no "PID.".
+        Backend::Screen => {
+            let (pid, name) = l.split_whitespace().next()?.split_once('.')?;
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(Session { attached: Some(l.contains("(Attached)")), ..session(name) })
+        }
+        // One name per line.
+        Backend::Zellij => Some(session(l.trim())),
+    }
 }
 
 /// SESSION, ATTACHED, WINDOWS, ACTIVE.
@@ -146,7 +170,7 @@ pub async fn run(args: &Args) -> i32 {
     let _ = stdout.read_to_end(&mut out).await;
     let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
 
-    let Some((now, sessions)) = parse(&String::from_utf8_lossy(&out), &nonce) else {
+    let Some((now, sessions)) = parse(&String::from_utf8_lossy(&out), &nonce, args.backend) else {
         if code == 0 {
             eprintln!("tssh: no session list from {}", args.host);
             return 1;
@@ -175,25 +199,46 @@ mod tests {
 
     #[test]
     fn parses_between_markers() {
-        let out = "motd junk\r\nTSSH-LIST n1 1000\r\ntssh-0a1b2c\t2\t0\t940\r\ntssh-work\t1\t1\t1000\r\nTSSH-LIST-END n1\r\n";
-        let (now, s) = parse(out, "n1").unwrap();
+        let out = "motd junk\r\nTSSH-LIST n1 1000\r\n2 0 940 tssh-0a1b2c\r\n1 1 1000 tssh-work\r\n\
+                   1 0 1000 not-tssh\r\nTSSH-LIST-END n1\r\n";
+        let (now, s) = parse(out, "n1", Backend::Tmux).unwrap();
         assert_eq!(now, 1000);
-        assert_eq!(s.len(), 2);
-        // Most recently active first.
-        assert_eq!(s[0].name, "tssh-work");
+        let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
+        // Most recently active first; other sessions dropped.
+        assert_eq!(names, ["tssh-work", "tssh-0a1b2c"]);
         assert_eq!(s[0].attached, Some(true));
+        assert_eq!(s[1].windows, "2");
         assert_eq!(ago(now, s[1].activity), "1m ago");
-        assert!(parse("TSSH-LIST n1 1000\n", "n1").is_none());
+        assert!(parse("TSSH-LIST n1 1000\n", "n1", Backend::Tmux).is_none());
     }
 
     #[test]
     fn drops_untrusted_names() {
-        let out = "TSSH-LIST n1 1000\ntssh-ok\t3\t0\t1\nwork\t1\t0\t1\ntssh-\t1\t0\t1\n\
-                   tssh-a;rm -rf ~\t1\t0\t1\ntssh-\x1b]0;x\x07\t1\t0\t1\ntssh-w\t\x1b[2J\t0\t1\nTSSH-LIST-END n1\n";
-        let (_, s) = parse(out, "n1").unwrap();
+        let out = "TSSH-LIST n1 1000\n3 0 1 tssh-ok\n1 0 1 work\n1 0 1 tssh-\n1 0 1 tssh-a;rm -rf ~\n\
+                   1 0 1 tssh-\x1b]0;x\x07\n\x1b[2J 0 1 tssh-w\nbogus\nTSSH-LIST-END n1\n";
+        let (_, s) = parse(out, "n1", Backend::Tmux).unwrap();
         let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["tssh-ok", "tssh-w"]);
         assert_eq!(s[1].windows, "-");
+    }
+
+    #[test]
+    fn parses_screen() {
+        let out = "TSSH-LIST n1 1000\nThere are screens on:\n\t4242.tssh-a\t(12/07/2026 10:00:00 AM)\t(Detached)\n\
+                   \t17.tssh-b\t(Attached)\n\t18.other\t(Detached)\n\tx.tssh-c\t(Detached)\n\
+                   3 Sockets in /run/screen/S-u.\nTSSH-LIST-END n1\n";
+        let (_, s) = parse(out, "n1", Backend::Screen).unwrap();
+        let got: Vec<_> = s.iter().map(|s| (s.name.as_str(), s.attached)).collect();
+        assert_eq!(got, [("tssh-a", Some(false)), ("tssh-b", Some(true))]);
+    }
+
+    #[test]
+    fn parses_zellij() {
+        let out = "TSSH-LIST n1 1000\ntssh-a\nother\ntssh-b \nTSSH-LIST-END n1\n";
+        let (_, s) = parse(out, "n1", Backend::Zellij).unwrap();
+        let names: Vec<&str> = s.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["tssh-a", "tssh-b"]);
+        assert_eq!((s[0].windows.as_str(), s[0].attached), ("-", None));
     }
 
     #[test]

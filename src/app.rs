@@ -440,7 +440,7 @@ impl App {
 
     fn show_picker(&mut self, list: &str) {
         let nonce = self.candidate.as_ref().unwrap().nonce.clone();
-        let Some((now, sessions)) = crate::list::parse(list, &nonce) else {
+        let Some((now, sessions)) = crate::list::parse(list, &nonce, self.args.backend) else {
             self.candidate.as_ref().unwrap().pty.write(format!("abort {nonce}\n").as_bytes());
             return;
         };

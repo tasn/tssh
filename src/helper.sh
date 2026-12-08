@@ -2,11 +2,10 @@
 #   sh helper.sh prepare ID BACKEND SESSION NONCE FRESH   (stdin/stdout: the ssh pty)
 #   sh helper.sh release ID BACKEND SESSION
 #   sh helper.sh free-ports ID   (close ID's previous ssh connection; exits 5)
-#   sh helper.sh list BACKEND NONCE   (tab-separated: name windows attached activity)
+#   sh helper.sh list BACKEND NONCE   (the multiplexer's own session list, between markers)
 #   sh helper.sh pick BACKEND NONCE   (list, then "pick NONCE ID SESSION" -> prepare)
 # Exit codes: 3 = helper error, 4 = ID already in use (FRESH=2), 5 = free-ports
-# done. Never 255
-# (reserved by ssh for connection errors).
+# done. Never 255 (reserved by ssh for connection errors).
 # FRESH: 0 = reconnect, 1 = first connect after choosing a session (pick),
 # 2 = first connect of a new invocation, whose random ID must not be in use.
 # Keep this file free of "\r" and of lines longer than ~1000 bytes: it is uploaded
@@ -21,6 +20,21 @@ mkdir -p "$DIR" 2>/dev/null || { echo "tssh-helper: cannot create $DIR" >&2; exi
 die() { echo "tssh-helper: $*" >&2; exit 3; }
 valid_id() { case $1 in '' | *[!0-9a-f]*) return 1 ;; esac; }
 valid_name() { case $1 in '' | *[!A-Za-z0-9_-]*) return 1 ;; esac; }
+
+# The pid in FILE, into $pid (fails if there is none).
+read_pid() {
+  pid=$(cat "$1" 2>/dev/null) || return 1
+  case $pid in '' | *[!0-9]*) return 1 ;; esac
+}
+
+# Wait up to TICKS tenths of a second for PID to exit.
+wait_gone() { # PID TICKS
+  i=0
+  while [ "$i" -lt "$2" ] && kill -0 "$1" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
 
 unlock() {
   [ -n "$LOCK" ] && rmdir "$LOCK" 2>/dev/null
@@ -51,22 +65,12 @@ is_mux() {
 }
 
 kick_ghost() {
-  f=$DIR/$ID.pid
-  [ -f "$f" ] || return 0
-  pid=$(cat "$f" 2>/dev/null)
-  case $pid in '' | *[!0-9]*) ;; *)
-    if [ "$pid" != "$$" ] && is_mux "$pid"; then
-      kill -HUP "$pid" 2>/dev/null
-      i=0
-      while [ "$i" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
-        sleep 0.1
-        i=$((i + 1))
-      done
-      kill -KILL "$pid" 2>/dev/null
-    fi
-    ;;
-  esac
-  rm -f "$f"
+  if read_pid "$DIR/$ID.pid" && [ "$pid" != "$$" ] && is_mux "$pid"; then
+    kill -HUP "$pid" 2>/dev/null
+    wait_gone "$pid" 10
+    kill -KILL "$pid" 2>/dev/null
+  fi
+  rm -f "$DIR/$ID.pid"
 }
 
 # ---- agent forwarding -------------------------------------------------------
@@ -113,8 +117,8 @@ agent_handoff() {
     [ -f "$r" ] || continue
     oid=${r##*.}
     sock=$(cat "$r" 2>/dev/null)
-    p=$(cat "$DIR/$oid.pid" 2>/dev/null) || continue
-    if [ -S "$sock" ] && kill -0 "$p" 2>/dev/null; then
+    read_pid "$DIR/$oid.pid" || continue
+    if [ -S "$sock" ] && kill -0 "$pid" 2>/dev/null; then
       agent_point "$sock" "$oid"
       return 0
     fi
@@ -146,8 +150,7 @@ zellij_attach() { exec zellij attach -c "$S"; }
 gc() {
   for f in "$DIR"/*.pid; do
     [ -f "$f" ] || continue
-    p=$(cat "$f" 2>/dev/null)
-    kill -0 "$p" 2>/dev/null || rm -f "$f"
+    read_pid "$f" && kill -0 "$pid" 2>/dev/null || rm -f "$f"
   done
   for f in "$DIR"/agentrec-*; do
     [ -f "$f" ] || continue
@@ -158,32 +161,18 @@ gc() {
   find "$DIR" -name 'helper-*.sh' -mtime +30 -exec rm -f {} + 2>/dev/null
 }
 
+# Every argument is checked before it reaches a file name or "sh -c".
 check_args() {
-  valid_id "$ID" || die "bad connection id"
+  [ -z "${ID+x}" ] || valid_id "$ID" || die "bad connection id"
   [ -z "${NONCE+x}" ] || valid_id "$NONCE" || die "bad nonce"
+  [ -z "${S+x}" ] || valid_name "$S" || die "bad session name"
+  case ${B-tmux} in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
   case ${FRESH-0} in 0 | 1 | 2) ;; *) die "bad flag" ;; esac
-  valid_name "$S" || die "bad session name"
-  case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
 }
 
 # ---- commands ---------------------------------------------------------------
 
-# sshd runs a command through a plain "$SHELL -c", unlike an interactive login.
-# Re-run inside the user's shell as a login + interactive shell, so profile and rc
-# files load exactly as with "ssh host", and tmux runs in that environment.
-cmd_prepare() {
-  [ $# -eq 5 ] || die "usage: prepare ID BACKEND SESSION NONCE FRESH"
-  ID=$1 B=$2 S=$3 NONCE=$4 FRESH=$5
-  check_args
-  TSSH_FWD_SOCK=${SSH_AUTH_SOCK:-}
-  export TSSH_FWD_SOCK
-  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-prepare $*"
-}
-
-cmd_login_prepare() {
-  [ $# -eq 5 ] || die "usage: login-prepare ID BACKEND SESSION NONCE FRESH"
-  ID=$1 B=$2 S=$3 NONCE=$4 FRESH=$5
-  check_args
+prepare() {
   command -v "$B" >/dev/null 2>&1 || die "$B is not installed on this server"
   agent_init
   lock
@@ -191,7 +180,7 @@ cmd_login_prepare() {
     # A new invocation's random ID: refuse it if another invocation has it (live
     # pidfile) or its session exists; the client then picks another. The pidfile
     # reserves it (this process becomes the multiplexer client).
-    p=$(cat "$DIR/$ID.pid" 2>/dev/null) && kill -0 "$p" 2>/dev/null && exit 4
+    read_pid "$DIR/$ID.pid" && kill -0 "$pid" 2>/dev/null && exit 4
     [ "$S" = "tssh-$ID" ] && "${B}_exists" && exit 4
     echo "$$" >"$DIR/$ID.pid"
   fi
@@ -224,10 +213,7 @@ cmd_login_prepare() {
   "${B}_attach"
 }
 
-cmd_release() {
-  [ $# -eq 3 ] || die "usage: release ID BACKEND SESSION"
-  ID=$1 B=$2 S=$3
-  check_args
+release() {
   agent_init
   lock
   agent_handoff
@@ -235,58 +221,21 @@ cmd_release() {
   unlock
 }
 
-# The sessions tssh created (tssh-<ID> and tssh-NAME), between markers (rc files may print to stdout).
+# The multiplexer's session list as it prints it, between markers (rc files may
+# print to stdout). The client parses it and keeps the tssh-* sessions.
 list_sessions() {
-  tab=$(printf '\t')
   echo "TSSH-LIST $NONCE $(date +%s)"
   case $B in
-  tmux)
-    # Space-separated (tmux turns tabs into "_"), name last.
-    tmux list-sessions -F '#{session_windows} #{session_attached} #{session_activity} #{session_name}' 2>/dev/null |
-      while read -r w a act name; do
-        case $name in tssh-*[!A-Za-z0-9_-]*) ;; tssh-?*) echo "$name$tab$w$tab$a$tab$act" ;; esac
-      done
-    ;;
-  screen)
-    screen -ls 2>/dev/null | awk -v t="$tab" '$1 ~ /^[0-9]+\.tssh-[A-Za-z0-9_-]+$/ {
-      n = $1; sub(/^[0-9]+\./, "", n); print n t "-" t (/\(Attached\)/ ? 1 : 0) t "-" }'
-    ;;
-  zellij)
-    zellij list-sessions -s 2>/dev/null | awk -v t="$tab" '/^tssh-[A-Za-z0-9_-]+$/ { print $1 t "-" t "-" t "-" }'
-    ;;
-  esac
+  tmux) tmux list-sessions -F '#{session_windows} #{session_attached} #{session_activity} #{session_name}' ;;
+  screen) screen -ls ;;
+  zellij) zellij list-sessions -s ;;
+  esac 2>/dev/null
   echo "TSSH-LIST-END $NONCE"
-}
-
-list_args() {
-  [ $# -eq 2 ] || die "usage: $cmd BACKEND NONCE"
-  B=$1 NONCE=$2
-  valid_id "$NONCE" || die "bad nonce"
-  case $B in tmux | screen | zellij) ;; *) die "bad backend $B" ;; esac
-}
-
-# Runs in the login shell like prepare, so PATH finds the multiplexer.
-cmd_list() {
-  list_args "$@"
-  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-list $*" </dev/null 2>/dev/null
-}
-
-cmd_login_list() {
-  list_args "$@"
-  list_sessions
 }
 
 # tssh -s without a name: list the sessions, let the client choose one,
 # then continue as prepare (in the same login shell, over the same connection).
-cmd_pick() {
-  list_args "$@"
-  TSSH_FWD_SOCK=${SSH_AUTH_SOCK:-}
-  export TSSH_FWD_SOCK
-  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-pick $*"
-}
-
-cmd_login_pick() {
-  list_args "$@"
+pick() {
   command -v "$B" >/dev/null 2>&1 || die "$B is not installed on this server"
   stty -echo 2>/dev/null
   list_sessions
@@ -300,7 +249,9 @@ cmd_login_pick() {
       set -- $answer
       set +f
       [ $# -eq 4 ] || die "bad pick"
-      cmd_login_prepare "$3" "$B" "$4" "$NONCE" 1
+      ID=$3 S=$4 FRESH=1
+      check_args
+      prepare
       ;;
     "abort $NONCE"*) exit 0 ;;
     esac
@@ -311,23 +262,14 @@ cmd_login_pick() {
 # and the ports it listens on, until it notices (sshd's ClientAliveInterval,
 # often never), so a new connection's -R would fail: close the old one first. It
 # is the parent of ID's multiplexer client.
-cmd_free_ports() {
-  [ $# -eq 1 ] || die "usage: free-ports ID"
-  ID=$1
-  valid_id "$ID" || die "bad connection id"
-  pid=$(cat "$DIR/$ID.pid" 2>/dev/null) || exit 5
-  case $pid in '' | *[!0-9]*) exit 5 ;; esac
-  is_mux "$pid" || exit 5
+free_ports() {
+  read_pid "$DIR/$ID.pid" && is_mux "$pid" || exit 5
   ppid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
   case $ppid in '' | *[!0-9]* | 1) exit 5 ;; esac
   case $(ps -p "$ppid" -o comm= 2>/dev/null) in
   *sshd*)
     kill -TERM "$ppid" 2>/dev/null
-    i=0
-    while [ "$i" -lt 20 ] && kill -0 "$ppid" 2>/dev/null; do
-      sleep 0.1
-      i=$((i + 1))
-    done
+    wait_gone "$ppid" 20
     ;;
   esac
   exit 5
@@ -336,13 +278,35 @@ cmd_free_ports() {
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
-prepare) cmd_prepare "$@" ;;
-login-prepare) cmd_login_prepare "$@" ;;
-release) cmd_release "$@" ;;
-free-ports) cmd_free_ports "$@" ;;
-list) cmd_list "$@" ;;
-login-list) cmd_login_list "$@" ;;
-pick) cmd_pick "$@" ;;
-login-pick) cmd_login_pick "$@" ;;
+prepare | login-prepare) want="ID B S NONCE FRESH" ;;
+release) want="ID B S" ;;
+free-ports) want=ID ;;
+list | login-list | pick | login-pick) want="B NONCE" ;;
 *) die "unknown command: $cmd" ;;
+esac
+args=$*
+for v in $want; do
+  [ $# -gt 0 ] || die "usage: $cmd $want"
+  eval "$v=\$1"
+  shift
+done
+[ $# -eq 0 ] || die "usage: $cmd $want"
+check_args
+
+case $cmd in
+# sshd runs a command through a plain "$SHELL -c", unlike an interactive login.
+# Re-run inside the user's shell as a login + interactive shell, so profile and rc
+# files load exactly as with "ssh host", and the multiplexer runs in that
+# environment (and is found on its PATH).
+prepare | list | pick)
+  TSSH_FWD_SOCK=${SSH_AUTH_SOCK:-}
+  export TSSH_FWD_SOCK
+  [ "$cmd" = list ] && exec </dev/null 2>/dev/null
+  exec "${SHELL:-/bin/sh}" -l -i -c "exec sh '$0' login-$cmd $args"
+  ;;
+login-prepare) prepare ;;
+login-list) list_sessions ;;
+login-pick) pick ;;
+release) release ;;
+free-ports) free_ports ;;
 esac
