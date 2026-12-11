@@ -64,6 +64,10 @@ The script re-runs itself in your login shell (`$SHELL -l -i`, so your
 profile and rc files load as with plain ssh), makes sure the session
 exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
 
+The terminal state lives on the server, in tmux. tssh only carries bytes
+between your terminal and tmux, and after a reconnect tmux redraws the whole
+screen, so there is nothing on your side to keep or replay.
+
 tssh is fully stateless and it differentiates its own sessions from the
 rest of the tmux sessions by prefixing all of its session names with `tss-`.
 
@@ -177,6 +181,31 @@ an error.
   replayed, since tssh can't know whether the server got them.
 - The server side runs your login shell, so your rc files are read on every
   reconnect. A slow rc means slower reconnects.
+
+## Future plans
+
+Because the terminal state lives on the server, the connection only has to
+get you the current screen. Unlike ssh, it doesn't have to deliver every
+byte, in order. That leaves a lot of room to improve the transport without
+changing anything else.
+
+This means that we can essentially get all of mosh's benefits without the
+downsides, and also learn from hindsight and fix issues that mosh suffers
+from such as lack of TCP fallback, agent forwarding, port forwarding, etc.
+
+High-level plan (essentially mosh):
+
+- On the first connect, tssh copies a small server binary over ssh, and
+  caches and checksums it the way it does the helper script today. No
+  daemon, no root.
+  - We will also support running old versions of these binaries if compatible
+    and only upgrade on good connections.
+- ssh still does the login, and is used to agree on a session key. After
+  that, traffic goes over UDP, encrypted with that key.
+- Only the latest screen state is sent. A lost packet is replaced by the
+  next update instead of holding everything behind it (no head-of-line
+  blocking), and switching networks is no longer a reconnect.
+
 
 ## Debugging
 
