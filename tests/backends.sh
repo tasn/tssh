@@ -83,7 +83,7 @@ run() {
   check "$B: same shell after reconnect" "see $B-a 'echo \"two-\$M\"' two-kept"
 
   "$TSSH" -b "$B" --list host >"$W/$B.list" 2>&1
-  check "$B: --list shows it with its rejoin command" "grep -q '^$sid .*tssh -s ${sid#tssh-} ${bopt}host\$' $W/$B.list"
+  check "$B: --list shows it with its rejoin command" "grep -q '^${sid#tssh-} .*tssh -s ${sid#tssh-} ${bopt}host\$' $W/$B.list"
 
   detach "$B-a"
   check "$B: detach exits 0" "wait_for 'screen_of $B-a | grep -q \"EXITED 0\"' 5"
@@ -97,7 +97,7 @@ run() {
   wait_for "screen_of $B-b | grep -q 'EXITED 0'" 5
 
   start "$B-c" -b "$B" -s host
-  check "$B: picker lists the session" "wait_for 'screen_of $B-c | grep -q \"1)  $sid \"' 10"
+  check "$B: picker lists the session" "wait_for 'screen_of $B-c | grep -q \"1)  ${sid#tssh-} \"' 10"
   O send-keys -t "$B-c" 1 Enter
   check "$B: picker attaches" "wait_for '[ \"\$(attached_count)\" -ge 4 ]' 10"
   check "$B: same shell after picking" "see $B-c 'echo \"four-\$M\"' four-kept"

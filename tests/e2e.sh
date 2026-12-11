@@ -151,7 +151,8 @@ echo $sleeper >"$C/abcdef.pid"
 check "taken: live pidfile refused" "taken abcdef tssh-main"
 kill $sleeper; rm -f "$C/abcdef.pid"
 
-# 5c. --list shows only the sessions tssh created (tssh-<ID> and tssh-NAME), with
+# 5c. --list shows only the sessions tssh created (tssh-<ID> and tssh-NAME, listed
+# without the prefix), with
 # the command to rejoin each; other tmux sessions are not listed. Works with no cached helper (uploaded over stdin) and with a chatty profile.
 I new-session -d -s not-tssh
 rm -f "$C"/helper-*.sh
@@ -160,8 +161,8 @@ echo 'echo "welcome to the server"' >>"$HOME/.profile"
 list_rc=$?
 check "list: exits 0" "[ $list_rc -eq 0 ]"
 check "list: header" "head -1 $W/list.out | grep -q '^SESSION  *ATTACHED  *WINDOWS  *ACTIVE  *REJOIN'"
-check "list: invocation session with -s command" "grep -q '^$d1_s .* tssh -s ${d1_s#tssh-} host\$' $W/list.out"
-check "list: named session with -s command" "grep -q '^tssh-main .* tssh -s main host\$' $W/list.out"
+check "list: invocation session with -s command" "grep -q '^${d1_s#tssh-} .* tssh -s ${d1_s#tssh-} host\$' $W/list.out"
+check "list: named session with -s command" "grep -q '^main .* tssh -s main host\$' $W/list.out"
 check "list: other tmux sessions hidden" "! grep -q not-tssh $W/list.out"
 check "list: profile output filtered" "! grep -q welcome $W/list.out"
 check "list: helper uploaded on first use" "ls $C/helper-*.sh >/dev/null 2>&1"
@@ -177,7 +178,7 @@ sed -i '/welcome to the server/d' "$HOME/.profile"
 start p -s host
 check "pick: menu shown" "wait_for 'screen_of p | grep -q \"Resume which session?\"' 5"
 check "pick: other tmux sessions hidden" "! screen_of p | grep -q not-tssh"
-pick_n=$(screen_of p | grep " $d1_s " | sed 's/^ *\([0-9]*\)).*/\1/')
+pick_n=$(screen_of p | grep " ${d1_s#tssh-} " | sed 's/^ *\([0-9]*\)).*/\1/')
 O send-keys -t p "$pick_n" Enter
 check "pick: resumes the chosen session" "wait_for 'I list-clients -t =$d1_s | grep -q .' 5 && [ \$(tsess | wc -l) -eq 2 ]"
 # The picking client attached over its first connection (conn 1), the one that listed.

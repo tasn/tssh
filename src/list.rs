@@ -99,10 +99,10 @@ fn parse_line(l: &str, backend: Backend) -> Option<Session> {
     }
 }
 
-/// SESSION, ATTACHED, WINDOWS, ACTIVE.
+/// SESSION (the name for -s, without "tssh-"), ATTACHED, WINDOWS, ACTIVE.
 pub fn cells(now: u64, s: &Session) -> Vec<String> {
     vec![
-        s.name.clone(),
+        s.name.strip_prefix("tssh-").unwrap_or(&s.name).to_string(),
         match s.attached {
             Some(true) => "yes".into(),
             Some(false) => "no".into(),
@@ -209,6 +209,8 @@ mod tests {
         assert_eq!(s[0].attached, Some(true));
         assert_eq!(s[1].windows, "2");
         assert_eq!(ago(now, s[1].activity), "1m ago");
+        // Shown without the prefix: the name to pass to -s.
+        assert_eq!(cells(now, &s[0]), ["work", "yes", "1", "now"]);
         assert!(parse("TSSH-LIST n1 1000\n", "n1", Backend::Tmux).is_none());
     }
 

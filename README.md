@@ -67,21 +67,21 @@ server, as with plain tmux. To see what's there before connecting:
 
 ```text
 $ tssh --list host
-SESSION      ATTACHED  WINDOWS  ACTIVE  REJOIN
-tssh-77c1a0  yes       1        now     tssh -s 77c1a0 host
-tssh-work    no        2        5m ago  tssh -s work host
-tssh-0e28e1  no        3        2h ago  tssh -s 0e28e1 host
+SESSION  ATTACHED  WINDOWS  ACTIVE  REJOIN
+77c1a0   yes       1        now     tssh -s 77c1a0 host
+work     no        2        5m ago  tssh -s work host
+0e28e1   no        3        2h ago  tssh -s 0e28e1 host
 ```
 
-Only `tssh-` sessions are listed, so your other tmux sessions stay out of
-the way. To join one back, run its REJOIN command, or let tssh ask:
+Only `tssh-` sessions are listed, by the name you'd pass to `-s`, so your
+other tmux sessions stay out of the way. To join one back, run its REJOIN command, or let tssh ask:
 
 ```text
 $ tssh -s host
-    SESSION      ATTACHED  WINDOWS  ACTIVE
-1)  tssh-77c1a0  yes       1        now
-2)  tssh-work    no        2        5m ago
-3)  tssh-0e28e1  no        3        2h ago
+    SESSION  ATTACHED  WINDOWS  ACTIVE
+1)  77c1a0   yes       1        now
+2)  work     no        2        5m ago
+3)  0e28e1   no        3        2h ago
 Resume which session? [1-3] 3
 ```
 
