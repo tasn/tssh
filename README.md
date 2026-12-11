@@ -171,7 +171,7 @@ dots, as above: TOML would read `[host.myserver.com]` as nested tables.
 `-b` beats the host section, which beats the top level. Unknown keys are
 an error.
 
-## Limits
+## Limitations
 
 - Keystrokes typed into a link that then dies may be lost. They are not
   replayed, since tssh can't know whether the server got them.
