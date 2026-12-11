@@ -1,36 +1,47 @@
-# tssh
+# tssh - Durability for SSH connections
 
-Reasons for existing:
-* Deeper integration with remote tmux as I always want tmux on the remote - so sessions.
-* Suspend laptop and coming back.
-* Agent working on reconnect to the remote tmux session.
-  * Agent working as you disconnect the yubikey.
-* Essentially fix a few papercuts that have been driving me mad.
-
-ssh into a tmux session that survives network changes, dropped connections
-and laptop sleep.
-
-```text
-tssh myhost
-```
+tssh enables ssh sessions that survive network changes, dropped connections,
+and a laptop sleep.
 
 tssh runs your normal `ssh`, so `~/.ssh/config`, ProxyJump, keys, the agent
-and known_hosts work as usual. The server needs `sh` and tmux (or screen, or
-zellij). Nothing is installed: no daemon, no open ports, no root.
+and known_hosts work as usual. The server only needs `sh` and tmux (or screen,
+or zellij). It works with any ssh server (nothing to install), so there's no
+additional daemon, no open ports, and no root required.
+
+To use it, replace `ssh` with `tssh` when connecting:
+
+```sh
+tssh [user@]host
+```
+
+Or more commonly:
+
+```sh
+# Named session
+tssh -s proj1 [user@]host
+
+# Additional ssh flags such as -A for agent forwarding
+tssh -s proj1 -A [user@]host
+```
+
+## What it's for
+
+- You always want tmux on the remote, so want a better integration.
+- You close the laptop and want to carry on where you were.
+- You run a thin client against a beefy remote machine.
+- You leave AI agents running remotely and check in on them.
+- Agent forwarding keeps working after reconnects, even when you unplug and replug a YubiKey.
 
 ## How it works
 
 When ssh exits because the connection died, tssh opens a new one and
-reattaches to the same session. tssh doesn't guess: a quiet connection is
-left alone until ssh's keepalive gives up on it, after 6 to 8 seconds (2s
-interval, 3 misses; set your own with `-o ServerAliveInterval=N -o
-ServerAliveCountMax=N`).
+reattaches to the same session. It uses shh's keepalive to detect connection
+failures. Default is 6 to 8 seconds (2s interval, 3 misses; set your own with
+`-o ServerAliveInterval=N -o ServerAliveCountMax=N`).
 
-If you can tell it's dead sooner, end it yourself: press the return (enter)
-key, then `~`, then `.`. That's `<return>~.`, ssh's own disconnect sequence;
-ssh exits and tssh reconnects right away. Inside a nested ssh, use
-`<return>~~.` to reach the inner one. `kill -USR1` on tssh also forces a
-reconnect.
+If you can tell it's dead sooner, you can trigger a reconnect by prressing
+the return (enter) key, then `~`, then `.` (`<return>~.`). This will make tssh
+reconnect immediately. `kill -USR1` on tssh also forces a reconnect.
 
 While there is no connection, a status line shows on the bottom row and
 tssh keeps retrying. Ctrl-C quits. Whenever tssh exits (you detach, it
@@ -53,6 +64,9 @@ The script re-runs itself in your login shell (`$SHELL -l -i`, so your
 profile and rc files load as with plain ssh), makes sure the session
 exists, waits for tssh's go-ahead, and then `exec`s `tmux attach`.
 
+tssh is fully stateless and it differentiates its own sessions from the
+rest of the tmux sessions by prefixing all of its session names with `tss-`.
+
 ## Sessions
 
 ```text
@@ -73,8 +87,7 @@ work     no        2        5m ago  tssh -s work host
 0e28e1   no        3        2h ago  tssh -s 0e28e1 host
 ```
 
-Only `tssh-` sessions are listed, by the name you'd pass to `-s`, so your
-other tmux sessions stay out of the way. To join one back, run its REJOIN command, or let tssh ask:
+To join one back, run its REJOIN command, or let tssh ask:
 
 ```text
 $ tssh -s host
@@ -85,12 +98,9 @@ $ tssh -s host
 Resume which session? [1-3] 3
 ```
 
-The list comes over the same connection that then attaches, so you log in
-once.
-
 `ATTACHED yes` can be a dead laptop that the server hasn't noticed yet.
 
-## Agent forwarding
+## Persistent ssh-agent forwarding
 
 With `-A`, shells in the session use `~/.cache/tssh/agent-<backend>-<session>`,
 a symlink that tssh points at the live forwarded agent after each reconnect.
@@ -123,7 +133,7 @@ cp target/release/tssh ~/.local/bin/
 
 Linux and macOS.
 
-## Completion
+## Shell completion
 
 ```sh
 source <(tssh --completions zsh)     # ~/.zshrc, after compinit
@@ -151,13 +161,15 @@ Everything else goes to ssh. Because tssh takes `-s` and `-b`, ssh's own
 ```toml
 backend = "zellij"
 
-[host.office333]
+[host."myserver.com"]
 backend = "tmux"
 ```
 
 `backend` is the default for `-b`. A `[host.NAME]` section matches the
-host as you type it, or the part after `user@`. `-b` beats the host
-section, which beats the top level. Unknown keys are an error.
+host as you type it, or the part after `user@`. Quote names that contain
+dots, as above: TOML would read `[host.myserver.com]` as nested tables.
+`-b` beats the host section, which beats the top level. Unknown keys are
+an error.
 
 ## Limits
 
@@ -180,7 +192,7 @@ tests/e2e.sh             # needs tmux, python3, script(1); no ssh server
 tests/backends.sh        # the same core flow on tmux, screen and zellij
 ```
 
-## Compared to
+## Alternatives
 
 mosh needs mosh-server on the server and UDP ports 60000-61000 open. It
 roams without reconnecting and echoes your typing locally, so it feels
